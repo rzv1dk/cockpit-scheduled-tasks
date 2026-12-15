@@ -107,7 +107,7 @@ window.stubSpawn = (argv, input) => {
     return "";
 };
 """ % VERSION
-PAGE_TITLES = {"index": ("Scheduled tasks", "Scheduled Tasks"), "webhooks": ("Webhooks", "Webhooks")}
+PAGE_TITLES = {"index": ("Scheduled tasks", "Scheduled Tasks")}
 
 
 def shots(page, name, ready="h1", reload=True):
@@ -158,7 +158,7 @@ with tempfile.TemporaryDirectory() as folder:
         for n, (name, (heading, brand)) in enumerate(PAGE_TITLES.items()):
             page.goto(f"{base.replace('index.html', name + '.html')}?n={n}")
             page.wait_for_selector(f"h1:has-text('{heading}')", timeout=10000)
-            assert page.locator(".sidebar a").all_inner_texts() == [("Webhooks" if name == "webhooks" else "Tasks"), "Logs", "Settings"]
+            assert page.locator(".sidebar a").all_inner_texts() == ["Tasks", "Logs", "Settings"]
             assert page.locator(f".topbar .brand:has-text('{brand}')").count() == 1
             page.wait_for_selector(".topbar .chip:has-text('Administrator')", timeout=10000)
             assert page.locator(f".topbar .brand:has-text('v{VERSION}')").count() == 1
@@ -260,51 +260,11 @@ with tempfile.TemporaryDirectory() as folder:
         page.locator(".modal button:text-is('Save')").click()
         page.wait_for_function("window.savedTask && window.savedTask.id === 'timer:fstrim.timer'", timeout=10000)
         assert page.evaluate("window.savedTask") == {"id": "timer:fstrim.timer", "schedule": {"kind": "daily", "time": "04:45"}, "randomDelay": 0}
-        # Webhooks: the list, history with calls, a new webhook that starts a task, and the listener's addresses.
-        page.goto(f"{base}?n=59#/webhooks")  # an old link to the webhooks tab opens the Webhooks page
-        page.wait_for_function("window.jumped === '/cockpit-scheduled-tasks/webhooks'", timeout=10000)
-        page.goto(f"{hooks_base}?n=60")
-        page.wait_for_selector(".hook-table tr:has-text('Deploy the site') >> text=100.64.0.9", timeout=10000)
-        assert page.locator(".hook-table tr:has-text('Report now') >> text=Disabled").count() == 1
-        assert page.locator(".hook-table tr:has-text('Report now') button:text-is('Enable')").count() == 1
-        assert page.locator(".hook-table .hook-url .mono:text-is('100.64.0.5:9091')").count() == 2, "the list shows where, not the secret"
-        assert "s" * 43 not in page.locator(".hook-table").inner_html(), "secrets aren't in the list"
-        for column in range(1, 6):
-            rights = page.locator(f".hook-table tbody tr .task-actions > :nth-child({column})").evaluate_all(
-                "els => els.map(e => Math.round(e.getBoundingClientRect().right))")
-            assert len(rights) == 2 and len(set(rights)) == 1, f"webhook action column {column} ends at {rights}"
-        page.click(".hook-table tr:has-text('Deploy the site') button:text-is('History')")
-        page.wait_for_selector(".task-history >> text=409 Already running", timeout=10000)
-        shots(page, "webhooks", ready=".task-history", reload=False)
-        page.click("button:text-is('New webhook')")
-        page.fill(".modal input[aria-label='Name']", "report-now-2")
-        page.select_option(".modal select[aria-label='What it does']", "task")
-        assert not page.locator(".modal textarea[aria-label='Command']").is_visible()
-        shots(page, "webhooks-new", ready=".modal", reload=False)
-        page.locator(".modal button:text-is('Create')").click()
-        page.wait_for_function("window.savedHook", timeout=10000)
-        hook = page.evaluate("window.savedHook")
-        assert hook["kind"] == "task" and hook["task"] == "timer:cockpit-task-nightly-report.timer" and hook["name"] == "report-now-2", hook
-        page.wait_for_selector(".overlay", state="detached", timeout=10000)
-        # Webhook logs: calls the listener answered.
-        page.click(".sidebar a:has-text('Logs')")
-        page.wait_for_selector(".log-table >> text=From 100.64.0.9, answered 202", timeout=10000)
-        assert page.evaluate("window.logArgs") == ["webhooks", "24"] and page.locator(".seg button:text-is('Calls')").count() == 1
-        # The listener is under Settings.
-        page.click(".sidebar a:has-text('Settings')")
-        page.wait_for_selector(".bind-list", timeout=10000)
-        assert page.locator(".bind-list input[value='iface:tailscale0']").is_checked()
-        assert page.locator(".bind-list input[value='addr:100.64.0.5']").is_disabled(), "a chosen interface includes its addresses"
-        assert page.locator(".bind-list input[value^='iface:veth']").count() == 0, "container links are left out"
-        names = page.locator(".bind-if .bind-name .mono").all_inner_texts()
-        assert names == ["tailscale0", "eth0", "docker0", "lo"], names
-        page.check(".bind-list input[value='addr:192.0.2.10']")
-        page.locator(".panel:has(.panel-title:text-is('Listener'))").scroll_into_view_if_needed()
-        shots(page, "webhooks-listener", ready=".bind-list", reload=False)
-        page.click(".panel:has(.panel-title:text-is('Listener')) button:text-is('Save')")
-        page.wait_for_function("window.savedListener", timeout=10000)
-        listener = page.evaluate("window.savedListener")
-        assert sorted(listener.pop("binds")) == ["addr:192.0.2.10", "iface:tailscale0"] and listener == {"enabled": True, "port": 9091, "tls": True}, listener
+        # Webhooks have their own plugin: old links to them open it.
+        page.goto(f"{hooks_base}?n=59")
+        page.wait_for_function("window.jumped === '/cockpit-webhooks'", timeout=10000)
+        page.goto(f"{base}?n=58#/webhooks")
+        page.wait_for_function("window.jumped === '/cockpit-webhooks'", timeout=10000)
         # Limited access: only the lock screen, and nothing is read.
         locked = browser.new_page(viewport={"width": 1280, "height": 900})
         locked.on("pageerror", lambda e: errors.append(str(e)))
@@ -318,4 +278,4 @@ with tempfile.TemporaryDirectory() as folder:
         browser.close()
     server.shutdown()
     assert not errors, errors
-print(f"Scheduled Tasks pages drew in Chrome without errors; tasks, history, alerts, the task and webhook dialogs, the listener and the lock screen work.")
+print("Scheduled Tasks pages drew in Chrome without errors; tasks, history, alerts, the task dialogs, Logs, links to Webhooks and the lock screen work.")

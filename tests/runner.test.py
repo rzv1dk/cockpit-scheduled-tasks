@@ -108,34 +108,12 @@ with tempfile.TemporaryDirectory() as units:
     assert m.save_alerts({"enabled": True, "url": "https://ntfy.example/topic"})["hasToken"], "a blank token keeps the saved one"
 print("Run history, task options and alert settings tests passed.")
 
-# Webhooks: where the listener may accept calls, the services it starts, and the links it shows.
-m.network_choices = lambda: [{"interface": "lo", "addresses": ["127.0.0.1"], "up": True},
-                             {"interface": "tailscale0", "addresses": ["100.64.0.5", "fd7a::5"], "up": True}]
-assert m.valid_binds(["iface:tailscale0", "addr:127.0.0.1", "iface:tailscale0"]) == ["addr:127.0.0.1", "iface:tailscale0"]
-assert m.valid_binds(["all", "iface:lo"]) == ["all"]
-for bad in ([], ["iface:eth9"], ["addr:198.51.100.1"], ["tailscale0"], "all"):
-    try:
-        m.valid_binds(bad)
-    except RuntimeError:
-        pass
-    else:
-        raise AssertionError(f"{bad} should be refused")
-assert m.bind_addresses(["iface:tailscale0"]) == ["100.64.0.5", "fd7a::5"] and m.bind_addresses(["all"]) is None
-urls = m.hook_urls({"tls": True, "port": 9091, "binds": ["iface:tailscale0"]}, "T" * 43)
-assert urls == ["https://100.64.0.5:9091/hook/" + "T" * 43, "https://[fd7a::5]:9091/hook/" + "T" * 43], urls
-text = m.hook_unit_text("x", {"kind": "command", "description": "Deploy", "user": "tester", "timeLimit": 15}, Path("/etc/cockpit-scheduled-tasks/webhooks/x.sh"))
-assert "User=tester" in text and "RuntimeMaxSec=15min" in text and "ExecStart=/bin/sh /etc/cockpit-scheduled-tasks/webhooks/x.sh" in text
-text = m.hook_unit_text("y", {"kind": "task", "description": "Trim", "task": "usertimer:tester:podman-auto-update.timer"}, None)
-assert "ExecStart=/usr/bin/systemctl --user -M tester@ start podman-auto-update.service" in text and "User=" not in text
-text = m.hook_unit_text("z", {"kind": "task", "description": "Trim", "task": "timer:fstrim.timer"}, None)
-assert "ExecStart=/usr/bin/systemctl start fstrim.service" in text
-print("Webhook binding, link and unit tests passed.")
+
 
 # Moving over from Settings: scripts, settings files and history move; task units point at the new folders.
 old, new, units = root / "old-etc", root / "new-etc", root / "units"
 m.OLD_ETC, m.OLD_STATE, m.ETC, m.TASK_UNITS = old, root / "old-state", new, units
-m.TASK_SCRIPTS, m.HOOK_SCRIPTS = new / "tasks", new / "webhooks"
-m.HOOKS_FILE, m.TASK_ALERTS = new / "webhooks.json", new / "task-alerts.json"
+m.TASK_SCRIPTS, m.TASK_ALERTS = new / "tasks", new / "task-alerts.json"
 m.has_systemd = lambda: False
 for folder in (old / "tasks", old / "webhooks", m.OLD_STATE, units / "apt-daily.timer.d"):
     folder.mkdir(parents=True)
@@ -154,14 +132,14 @@ m.log_change = lambda *a, **k: None
 result = m.migrate()
 assert (new / "tasks" / "backup.sh").read_text() == f"#!/bin/sh\n{m.TASK_MARK} Task backup.\necho hi\n"
 assert (new / "tasks" / "backup.sh").stat().st_mode & 0o777 == 0o750, "permissions are kept"
-assert not (old / "tasks").exists() and (new / "webhooks" / "deploy.sh").exists()
-assert json.loads(m.HOOKS_FILE.read_text()) == {"hooks": {"deploy": {}}} and m.HOOKS_FILE.stat().st_mode & 0o777 == 0o600
-assert m.TASK_STATE.exists() and m.HOOK_CALLS.exists() and m.TASK_ALERTS.exists() and not (m.OLD_STATE / "tasks.json").exists()
+assert not (old / "tasks").exists()
+assert (old / "webhooks" / "deploy.sh").exists() and (old / "webhooks.json").exists(), "webhooks are left for the Webhooks plugin"
+assert m.TASK_STATE.exists() and m.TASK_ALERTS.exists() and not (m.OLD_STATE / "tasks.json").exists()
 assert f"ExecStart=/bin/sh {new}/tasks/backup.sh" in (units / "cockpit-task-backup.service").read_text()
 assert m.TASK_MARK in (units / "cockpit-task-backup.service").read_text()
-assert f"ExecStart=/bin/sh {new}/webhooks/deploy.sh" in (units / "cockpit-hook-deploy.service").read_text()
+assert f"ExecStart=/bin/sh {old}/webhooks/deploy.sh" in (units / "cockpit-hook-deploy.service").read_text(), "and their units"
 assert (units / "apt-daily.timer.d" / m.OVERRIDE_NAME).exists() and not (units / "apt-daily.timer.d" / m.OLD_OVERRIDE).exists()
 assert str(old) in (units / "other.service").read_text(), "units that aren't ours are left alone"
-assert any("updated 3 task units" in d for d in result["done"]), result
+assert any("updated 2 task units" in d for d in result["done"]), result
 assert m.migrate() == {"done": []}, "a second run changes nothing"
 print("Moving over from Settings tests passed.")

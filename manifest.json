@@ -24,22 +24,6 @@
                     ]
                 }
             ]
-        },
-        "webhooks": {
-            "label": "Webhooks",
-            "order": 43,
-            "keywords": [
-                {
-                    "matches": [
-                        "webhook",
-                        "webhooks",
-                        "hook",
-                        "trigger",
-                        "http trigger",
-                        "automation"
-                    ]
-                }
-            ]
         }
     }
 }

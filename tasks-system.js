@@ -27,14 +27,6 @@ const SYS = (() => {
         if (run_ !== null && (action !== "output" || !/^[0-9a-f]{32}$/.test(run_))) throw new Error("Invalid run.");
         return JSON.parse(await run([RUNNER, `task-${action}`, id, ...(run_ ? [run_] : [])]));
     }
-    const hooks = async () => JSON.parse(await run([RUNNER, "hooks"]));
-    async function hookAction(action, name, run_ = null) {
-        if (!["run", "stop", "delete", "enable", "disable", "output"].includes(action) || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(name)) throw new Error("Invalid webhook action.");
-        if (run_ !== null && (action !== "output" || !/^[0-9a-f]{32}$/.test(run_))) throw new Error("Invalid run.");
-        return JSON.parse(await run([RUNNER, `hook-${action}`, name, ...(run_ ? [run_] : [])]));
-    }
-    const hookSave = async request => JSON.parse(await runWith([RUNNER, "hook-save"], request));
-    const listenerSave = async request => JSON.parse(await runWith([RUNNER, "listener-save"], request));
     const alertsSave = async request => JSON.parse(await runWith([RUNNER, "task-alerts-save"], request));
     const alertsTest = async () => JSON.parse(await run([RUNNER, "task-alerts-test"]));
     const taskSave = async request => JSON.parse(await runWith([RUNNER, "task-save"], request));
@@ -42,12 +34,12 @@ const SYS = (() => {
     const version = async () => JSON.parse(await run([RUNNER, "version"]));
     const about = async () => JSON.parse(await run([RUNNER, "about"]));
     async function logs(kind, hours) {
-        if (!["tasks", "webhooks"].includes(kind) || ![1, 6, 24, 168, 720].includes(hours)) throw new Error("Invalid log filter.");
+        if (kind !== "tasks" || ![1, 6, 24, 168, 720].includes(hours)) throw new Error("Invalid log filter.");
         return JSON.parse(await run([RUNNER, "logs", kind, String(hours)]));
     }
     async function log(id) {
         if (!/^\d{8}T\d{6}Z-[0-9a-f]{8}$/.test(id || "")) throw new Error("Invalid log ID.");
         return JSON.parse(await run([RUNNER, "log", id]));
     }
-    return { about, logs, log, tasks, taskAction, hooks, hookAction, hookSave, listenerSave, alertsSave, alertsTest, taskSave, taskPreview, version };
+    return { about, logs, log, tasks, taskAction, alertsSave, alertsTest, taskSave, taskPreview, version };
 })();
