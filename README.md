@@ -8,7 +8,7 @@ It opens only with Cockpit's administrative access: in limited access it shows a
 
 ### Overview
 
-The first page: tiles for the number of tasks, failed ones (on their last run), those running now, disabled ones and whether failure alerts are on, each opening the matching list; a warning naming any failed tasks; and what runs next and what ran last, with how it went. **Version** (at the bottom) shows the installed version and the newest on GitHub (the latest release, or the main branch if it is newer; checked once an hour, or on **Check again**). When a newer one is there, **Update now** installs it with the Updates plugin's installer and shows its output; then **Reload Cockpit** loads it. Updating needs [Updates](https://github.com/rzv1dk/cockpit-settings) installed.
+The first page: tiles for the number of tasks, failed ones (on their last run), those running now, disabled ones and whether failure alerts are on, each opening the matching list; a warning naming any failed tasks; and what runs next and what ran last, with how it went. **Version** (at the bottom) shows the installed version and the newest on GitHub (the latest release, or the main branch if it is newer; checked once an hour, or on **Check again**). When a newer one is there, **Update now** installs it with the Updates plugin's installer and shows its output; then **Reload Cockpit** loads it. Updating needs [Updates](https://github.com/rzv1dk/cockpit-updates) installed.
 
 ### Tasks
 
@@ -41,7 +41,7 @@ The pages run a root helper, `/usr/local/sbin/cockpit-scheduled-tasks-runner`, t
 
 ## Install
 
-The easiest way is **Updates → Plugins → Install** if you use [Settings](https://github.com/rzv1dk/cockpit-settings), which also updates and removes it. From the command line, for the account you sign in to Cockpit with:
+The easiest way is **Updates → Plugins → Install** if you use [Settings](https://github.com/rzv1dk/cockpit-updates), which also updates and removes it. From the command line, for the account you sign in to Cockpit with:
 
 ```sh
 curl -fsSL https://github.com/rzv1dk/cockpit-scheduled-tasks/releases/latest/download/install.sh | sh

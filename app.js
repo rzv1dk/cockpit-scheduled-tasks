@@ -222,9 +222,9 @@ function alertsPanel() {
     const shared = a.shared;
     if (shared && shared.enabled && shared.tasks)
         return panel("Alerts", h("p", {}, badge("On", "ok"), " Failed tasks are reported by Updates' notifications, with the other plugins' alerts."),
-            h("div", { class: "toolbar" }, button("Open Notifications", () => cockpit.jump("/cockpit-settings/settings"))));
+            h("div", { class: "toolbar" }, button("Open Notifications", () => cockpit.jump("/cockpit-updates/settings"))));
     const sharedNote = shared ? h("p", { class: "help" }, "Updates can send alerts for every plugin from one place (Updates > Settings > Notifications). ",
-        "Once it sends task failures, this plugin's own alerts below turn off.", " ", h("a", { href: "#", onclick: e => { e.preventDefault(); cockpit.jump("/cockpit-settings/settings") } }, "Open Notifications")) : null;
+        "Once it sends task failures, this plugin's own alerts below turn off.", " ", h("a", { href: "#", onclick: e => { e.preventDefault(); cockpit.jump("/cockpit-updates/settings") } }, "Open Notifications")) : null;
     const enabled = h("input", { type: "checkbox", checked: a.enabled });
     const url = h("input", { type: "text", value: a.url, placeholder: "https://ntfy.sh/your-private-topic", "aria-label": "Send alerts to" });
     const token = h("input", { type: "password", placeholder: a.hasToken ? "Saved (leave blank to keep)" : "Optional", "aria-label": "Access token", autocomplete: "off" });
@@ -601,7 +601,7 @@ function aboutPanel() {
             fact("Change records", a?.logs)),
         a?.version && a.version !== VERSION ? banner("warn", "This page and its helper are different versions. Update Scheduled Tasks in Updates > Plugins.") : null,
         h("p", { class: "help" }, "Scheduled Tasks is installed, updated and removed in ",
-            h("a", { href: "#", onclick: e => { e.preventDefault(); cockpit.jump("/cockpit-settings/plugins") } }, "Updates > Plugins"),
+            h("a", { href: "#", onclick: e => { e.preventDefault(); cockpit.jump("/cockpit-updates/plugins") } }, "Updates > Plugins"),
             ". Removing it leaves your tasks running; it turns off failure alerts, which need its helper."));
 }
 function settingsPage() {

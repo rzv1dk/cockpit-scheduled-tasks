@@ -32,7 +32,8 @@ OLD_ETC = Path("/etc/cockpit-settings")
 OLD_STATE = Path("/var/lib/cockpit-settings")
 OLD_MARK = "# Managed by Cockpit Settings: Scheduled tasks."
 OLD_OVERRIDE = "cockpit-settings-schedule.conf"
-SETTINGS_CRON = Path("/etc/cron.d/cockpit-settings")  # Settings' automatic package updates, listed as its task
+SETTINGS_CRON = Path("/etc/cron.d/cockpit-settings")  # Updates' automatic package updates before Updates 0.12.0
+UPDATES_CRON = Path("/etc/cron.d/cockpit-updates")     # Updates' automatic package updates, listed as its task
 OLD_UNITS = ("cockpit-settings-task-watch.timer", "cockpit-settings-task-watch.service")
 
 def ensure():
@@ -106,6 +107,9 @@ DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 PLUGIN_TASKS = [
     (re.compile(r"cockpit-media-youtube@(.+)\.timer$"), "Media Manager", "YouTube shortcuts for {0}", "/disk-usage/youtube"),
     (re.compile(r"cockpit-media-tvshows@(.+)\.timer$"), "Media Manager", "TV Shows check for {0}", "/disk-usage/tvshows"),
+    (re.compile(r"cockpit-cloud-sync-job-(.+)\.timer$"), "Cloud Sync", "Backup job {0}", "/cloud-sync/jobs"),
+    (re.compile(r"cockpit-notify-(watch)\.timer$"), "Updates", "Notifications check ({0})", "/cockpit-updates/settings"),
+    (re.compile(r"cockpit-updates-(restart)\.timer$"), "Updates", "Restart when needed ({0})", "/cockpit-updates/schedule"),
 ]
 
 
@@ -320,8 +324,8 @@ def cron_tasks(now):
             owner, link, name = None, None, cron_name(job)
             if path.parent == CRON_D and not job["comment"] and "run-parts" not in job["command"]:
                 name = path.name  # a package's cron file, named after the package
-            if path == SETTINGS_CRON:
-                owner, link, name = "Settings", "/cockpit-settings/schedule", "Automatic package updates"
+            if path in (UPDATES_CRON, SETTINGS_CRON):
+                owner, link, name = "Updates", "/cockpit-updates/schedule", "Automatic package updates"
             elif path.name == "cloud-sync":
                 owner, link = "Cloud Sync", "/cloud-sync"
             tasks.append(cron_task(job, now, owner, link, name, str(path), editable=False))
@@ -1275,7 +1279,7 @@ WEBHOOKS_RUNNER = "/usr/local/sbin/cockpit-webhooks-runner"
 
 
 # ---------- Logs: this plugin's changes, and the runs and calls of its tasks or webhooks ----------
-OLD_LOGS = Path("/var/log/cockpit-settings")  # changes made in Settings before Scheduled Tasks became its own plugin
+OLD_LOGS = Path("/var/log/cockpit-updates")  # changes made in Settings (now Updates) before Scheduled Tasks became its own plugin
 LOG_HOURS = (1, 6, 24, 168, 720)
 
 
