@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "1.2.0";
+const VERSION = "1.3.0";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -522,6 +522,8 @@ function overviewPage() {
         h("div", { class: "ov-cols" },
             panel("Coming up", rows(upcoming, t => whenText(t.next), "Nothing is scheduled.")),
             panel("Recently run", rows(recent, t => whenText(t.last), "Nothing has run yet."))),
+        typeof PluginUpdate === "undefined" ? null : panel("Scheduled Tasks version", PluginUpdate.panel({ name: "Scheduled Tasks",
+            repo: "rzv1dk/cockpit-scheduled-tasks", installer: "scheduled-tasks", version: VERSION, versionFile: "VERSION" })),
     ];
 }
 

@@ -19,7 +19,7 @@ SERVER = r"""
 window.ranCommands = [];
 const NOW = Math.floor(Date.now() / 1000);
 const can = (run, pause, edit, del, output) => ({run, pause, edit, delete: del, output});
-const TASKS = {systemd: true, cron: true, accounts: ["root", "tester"], timezone: "Australia/Adelaide",
+const TASKS = {systemd: true, cron: true, accounts: ["root", "tester"], timezone: "Etc/UTC",
     alerts: {enabled: false, url: "", hasToken: false}, tasks: [
     {id: "timer:cockpit-task-nightly-report.timer", kind: "timer", name: "Write a nightly report", unit: "cockpit-task-nightly-report.timer",
      description: "Write a nightly report", command: "echo report\necho done", user: "tester", schedule: "*-*-* 02:30:00", calendar: "*-*-* 02:30:00",
@@ -47,7 +47,7 @@ const TASKS = {systemd: true, cron: true, accounts: ["root", "tester"], timezone
      command: "test -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.daily; }", user: "root", schedule: "25 6 * * *",
      when: "Daily at 06:25", next: NOW + 20000, last: null, result: null, enabled: true, paused: false, owner: null, link: null,
      source: "/etc/crontab", createdHere: false, scripts: ["apt-compat", "dpkg", "logrotate"], anacron: false, can: can(true, false, false, false, true)}]};
-const HOOKS = {systemd: true, timezone: "Australia/Adelaide", accounts: ["root", "tester"],
+const HOOKS = {systemd: true, timezone: "Etc/UTC", accounts: ["root", "tester"],
     tasks: [{id: "timer:cockpit-task-nightly-report.timer", name: "Write a nightly report"}],
     listener: {enabled: true, port: 9091, tls: true, binds: ["iface:tailscale0"], active: "active", problem: "", certificate: true, firewall: "",
         interfaces: [{interface: "lo", addresses: ["127.0.0.1"], up: true}, {interface: "eth0", addresses: ["192.0.2.10"], up: true},
@@ -63,16 +63,18 @@ const RUNS = [{id: "a".repeat(32), start: NOW - 80000, end: NOW - 79990, result:
               {id: "b".repeat(32), start: NOW - 166400, end: NOW - 162800, result: "timeout", exit: null, lines: 9}];
 window.stubSpawn = (argv, input) => {
     window.ranCommands.push(argv);
+    if (argv[0] === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v1.0.0"}) : "9.9.9\n";
+    if (argv[0] === "/usr/local/sbin/cockpit-plugins-update") return "== scheduled-tasks\n  installing 9.9.9\n";
     const runner = argv.indexOf("/usr/local/sbin/cockpit-scheduled-tasks-runner");
     if (runner >= 0) {
         const [command, arg] = argv.slice(runner + 1);
         if (command === "tasks") return JSON.stringify(TASKS);
         if (command === "logs") {
             window.logArgs = argv.slice(runner + 2);
-            return JSON.stringify(argv[runner + 2] === "webhooks" ? {timezone: "Australia/Adelaide", hours: 24, truncated: false, entries: [
+            return JSON.stringify(argv[runner + 2] === "webhooks" ? {timezone: "Etc/UTC", hours: 24, truncated: false, entries: [
                 {at: NOW - 600, type: "call", level: "info", title: "deploy-site called", message: "From 100.64.0.9, answered 202"},
                 {at: NOW - 590, type: "run", level: "info", title: "deploy-site finished", message: "Finished cockpit-hook-deploy-site.service."}]}
-                : {timezone: "Australia/Adelaide", hours: 24, truncated: false, entries: [
+                : {timezone: "Etc/UTC", hours: 24, truncated: false, entries: [
                 {at: NOW - 300, type: "run", level: "error", title: "nightly-report failed", message: "cockpit-task-nightly-report.service: Failed with result 'timeout'."},
                 {at: NOW - 900, type: "change", level: "info", title: "created task nightly-report", message: "by tester", ref: "20261215T010000Z-abcdef12"},
                 {at: NOW - 1800, type: "run", level: "info", title: "fstrim finished", message: "Finished fstrim.service."}]});
@@ -80,7 +82,7 @@ window.stubSpawn = (argv, input) => {
         if (command === "log") return JSON.stringify({text: "created task nightly-report\nCreated by tester\n"});
         if (command === "about") return JSON.stringify({version: "%s", runner: "/usr/local/sbin/cockpit-scheduled-tasks-runner",
             scripts: "/etc/cockpit-scheduled-tasks/tasks", hookScripts: "/etc/cockpit-scheduled-tasks/webhooks", settings: "/etc/cockpit-scheduled-tasks",
-            logs: "/var/log/cockpit-scheduled-tasks", timezone: "Australia/Adelaide", systemd: true});
+            logs: "/var/log/cockpit-scheduled-tasks", timezone: "Etc/UTC", systemd: true});
         if (command === "task-preview") {
             const request = JSON.parse(input || "{}");
             if (request.schedule && request.schedule.kind === "custom" && !request.schedule.calendar) return {fail: "Enter a calendar expression."};
@@ -176,6 +178,11 @@ with tempfile.TemporaryDirectory() as folder:
         assert page.locator(".banner >> text=YouTube shortcuts for tester").count() == 1
         assert page.locator(".panel:has-text('Coming up') .ov-row").count() >= 3 and page.locator(".panel:has-text('Recently run') .ov-row").count() >= 3
         shots(page, "overview", ready=".ov-cols")
+        page.wait_for_selector(".pu >> text=Update available: v9.9.9 (main branch)", timeout=10000)
+        page.once("dialog", lambda d: d.accept())
+        page.click(".pu button:text-is('Update now')")
+        page.wait_for_selector(".pu >> text=Finished: reload Cockpit to load the new version", timeout=10000)
+        assert ["/usr/local/sbin/cockpit-plugins-update", "--user", "tester", "--only", "scheduled-tasks"] in page.evaluate("window.ranCommands")
         page.click("button:text-is('See failed tasks')")
         page.wait_for_selector(".seg button.on:has-text('Failed')", timeout=10000)
         assert page.locator(".task-table tbody tr").count() == 1
@@ -188,7 +195,7 @@ with tempfile.TemporaryDirectory() as folder:
         assert page.locator(".task-table tr:has-text('YouTube') >> text=Failed").count() == 1
         assert page.locator(".task-table tr:has-text('Container auto-update') button:text-is('Stop')").count() == 1, "a running task offers Stop"
         assert page.locator(".task-table tr:has-text('cron.daily') >> text=Runs 3 scripts: apt-compat, dpkg, logrotate").count() == 1
-        assert page.locator("text=in the server's time zone, Australia/Adelaide").count() == 1
+        assert page.locator("text=in the server's time zone, Etc/UTC").count() == 1
         assert page.locator(".task-table th:text-is('Last status')").count() == 1
         for column in range(1, 6):  # three over two, or five in a row
             rights = page.locator(f".task-table tbody tr .task-actions > :nth-child({column})").evaluate_all(
@@ -290,4 +297,4 @@ with tempfile.TemporaryDirectory() as folder:
         browser.close()
     server.shutdown()
     assert not errors, errors
-print("Scheduled Tasks pages drew in Chrome without errors; tasks, history, alerts, the task dialogs, Logs, links to Webhooks and the lock screen work.")
+print("Scheduled Tasks pages drew in Chrome without errors; the version check and update, tasks, history, alerts, the task dialogs, Logs, links to Webhooks and the lock screen work.")

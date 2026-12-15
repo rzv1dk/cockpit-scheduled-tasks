@@ -18,7 +18,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for f in tasks-system.js app.js; do node --check "$f"; done
+          for f in plugin-update.js tasks-system.js app.js; do node --check "$f"; done
           python3 -m py_compile cockpit-scheduled-tasks-runner
           pip install --quiet pyflakes && python3 -m pyflakes cockpit-scheduled-tasks-runner
           grep -Fx "VERSION = \"$(cat VERSION)\"" cockpit-scheduled-tasks-runner
@@ -42,7 +42,7 @@ jobs:
           set -euo pipefail
           version=$(cat VERSION)
           mkdir -p build/stage/cockpit-scheduled-tasks
-          install -m 0644 tasks-system.js app.js app.css index.html webhooks.html manifest.json README.md VERSION LICENSE build/stage/cockpit-scheduled-tasks/
+          install -m 0644 plugin-update.js tasks-system.js app.js app.css index.html webhooks.html manifest.json README.md VERSION LICENSE build/stage/cockpit-scheduled-tasks/
           install -m 0755 cockpit-scheduled-tasks-runner build/stage/cockpit-scheduled-tasks/
           tar -C build/stage --owner=0 --group=0 --numeric-owner -czf "build/cockpit-scheduled-tasks-v${version}.tar.gz" cockpit-scheduled-tasks
           install -m 0644 install.sh build/install.sh
