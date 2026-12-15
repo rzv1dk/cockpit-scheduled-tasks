@@ -1,10 +1,14 @@
 # Scheduled Tasks for Cockpit
 
-A [Cockpit](https://cockpit-project.org/) plugin for a server's scheduled jobs: every systemd timer and cron job in one place, your own tasks, their run history and failure alerts. It appears under **System** in Cockpit's menu as **Scheduled Tasks**, with **Tasks**, **Logs** and **Settings** in its sidebar, in the same layout as Settings, Webhooks, Network, Storage Console, Cloud Sync and Media Manager. It took over Settings' Scheduled tasks page in Settings 0.7.0. Webhooks, which can start these tasks from another system, are their own plugin: [cockpit-webhooks](https://github.com/rzv1dk/cockpit-webhooks) (they were part of this plugin in 1.0.0).
+A [Cockpit](https://cockpit-project.org/) plugin for a server's scheduled jobs: every systemd timer and cron job in one place, your own tasks, their run history and failure alerts. It appears under **System** in Cockpit's menu as **Scheduled Tasks**, with **Overview**, **Tasks**, **Logs** and **Settings** in its sidebar, in the same layout as Settings, Webhooks, Network, Storage Console, Cloud Sync and Media Manager. It took over Settings' Scheduled tasks page in Settings 0.7.0. Webhooks, which can start these tasks from another system, are their own plugin: [cockpit-webhooks](https://github.com/rzv1dk/cockpit-webhooks) (they were part of this plugin in 1.0.0).
 
 It opens only with Cockpit's administrative access: in limited access it shows a lock screen and reads nothing.
 
 ## Pages
+
+### Overview
+
+The first page: tiles for the number of tasks, failed ones (on their last run), those running now, disabled ones and whether failure alerts are on, each opening the matching list; a warning naming any failed tasks; and what runs next and what ran last, with how it went.
 
 ### Tasks
 
@@ -36,7 +40,7 @@ The pages run a root helper, `/usr/local/sbin/cockpit-scheduled-tasks-runner`, t
 
 ## Install
 
-The easiest way is **Settings → Plugins → Install** if you use [Settings](https://github.com/rzv1dk/cockpit-settings), which also updates and removes it. From the command line, for the account you sign in to Cockpit with:
+The easiest way is **Updates → Plugins → Install** if you use [Settings](https://github.com/rzv1dk/cockpit-settings), which also updates and removes it. From the command line, for the account you sign in to Cockpit with:
 
 ```sh
 curl -fsSL https://github.com/rzv1dk/cockpit-scheduled-tasks/releases/latest/download/install.sh | sh

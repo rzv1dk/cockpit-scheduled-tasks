@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -19,6 +19,11 @@ function h(tag, attrs, ...children) {
     return el;
 }
 const ICONS = {
+    overview: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+    warn: '<path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17h.01"/>',
+    play: '<circle cx="12" cy="12" r="9"/><path d="M10 8.5l5 3.5-5 3.5z"/>',
+    pause: '<circle cx="12" cy="12" r="9"/><path d="M10 9v6M14 9v6"/>',
+    bell: '<path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4z"/><path d="M10 20a2 2 0 0 0 4 0"/>',
     tasks: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4M8 14l2 2 4-4"/>',
     logs: '<path d="M7 3h7l5 5v13H7z"/><path d="M14 3v5h5M10 13h6M10 17h6"/>',
     settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9 7 7M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/>',
@@ -45,7 +50,7 @@ const badge = (label, kind = "") => h("span", { class: `badge ${kind}` }, label)
 const panel = (title, ...content) => h("div", { class: "panel" }, h("div", { class: "panel-title" }, title), h("div", { class: "panel-body" }, ...content));
 const banner = (kind, ...content) => h("div", { class: `banner ${kind}` }, h("div", { class: "txt" }, ...content));
 const state = {
-    page: "tasks", admin: null,
+    page: "overview", admin: null,
     tasks: null, tasksError: "", tasksBusy: false, taskFilter: "all", taskSearch: "", taskOutput: null, taskWorking: "",
     logs: null, logsError: "", logsBusy: false, logType: "all", logHours: 24, logSearch: "", about: null,
 };
@@ -482,6 +487,44 @@ function taskEditor(t) {
     });
 }
 
+/* ---------- Overview: what needs attention, what runs next, and what ran last ---------- */
+function overviewPage() {
+    const data = state.tasks;
+    const head = title("Overview", "The server's scheduled tasks at a glance: failures, what runs next and what ran last.");
+    if (!data) return [head, state.tasksError ? banner("bad", state.tasksError) : h("p", {}, state.tasksBusy ? "Loading scheduled tasks…" : "")];
+    const list = data.tasks;
+    const failed = list.filter(t => ["failed", "timeout"].includes(t.result));
+    const running = list.filter(t => t.result === "running");
+    const disabled = list.filter(t => !t.enabled);
+    const upcoming = list.filter(t => t.enabled && t.next).sort((a, b) => a.next - b.next).slice(0, 6);
+    const recent = list.filter(t => t.last).sort((a, b) => b.last - a.last).slice(0, 6);
+    const open = filter => { state.taskFilter = filter; cockpit.location.go(["tasks"]) };
+    const tile = (ic, color, label, value, sub, action) => h("button", { type: "button", class: "tile", onclick: action },
+        h("span", { class: `tic ${color}` }, icon(ic)), h("span", {}, h("div", { class: "ts" }, label), h("div", { class: "tt big" }, value), sub ? h("div", { class: "ts" }, sub) : null));
+    const rows = (tasks, when, empty) => tasks.length ? h("table", { class: "grid ov-table" },
+        h("tbody", {}, tasks.map(t => h("tr", { class: "ov-row", onclick: () => { state.taskSearch = t.name; open("all") } },
+            h("td", {}, h("div", { class: "name" }, t.name), h("div", { class: "sub" }, t.when || t.source || "")),
+            h("td", { class: "nowrap" }, when(t)),
+            h("td", { class: "ov-status" }, t.result ? resultBadge(t.result) : null)))))
+        : h("p", { class: "empty" }, empty);
+    return [head,
+        data.timezone ? h("p", { class: "help zone-note" }, `Times are in the server's time zone, ${data.timezone}.`) : null,
+        failed.length ? banner("bad", h("b", {}, `${failed.length} task${failed.length === 1 ? "" : "s"} failed on the last run: `),
+            failed.slice(0, 4).map(t => t.name).join(", "), failed.length > 4 ? ` and ${failed.length - 4} more` : "", ". ",
+            button("See failed tasks", () => open("failed"))) : null,
+        h("div", { class: "tiles ov-tiles" },
+            tile("tasks", "c-blue", "Scheduled tasks", String(list.length), `${list.filter(t => t.createdHere).length} created here`, () => open("all")),
+            tile("warn", failed.length ? "c-amber" : "c-green", "Failed", String(failed.length), failed.length ? "on their last run" : "No failures", () => open("failed")),
+            tile("play", "c-teal", "Running now", String(running.length), running.length ? running.map(t => t.name).slice(0, 2).join(", ") : "Nothing running", () => open("all")),
+            tile("pause", "c-slate", "Disabled", String(disabled.length), disabled.length ? "kept, but not run" : "All enabled", () => open("paused")),
+            tile("bell", data.alerts?.enabled ? "c-violet" : "c-slate", "Failure alerts", data.alerts?.enabled ? "On" : "Off",
+                data.alerts?.enabled ? "a message when a task fails" : "Turn on in Settings", () => cockpit.location.go(["settings"]))),
+        h("div", { class: "ov-cols" },
+            panel("Coming up", rows(upcoming, t => whenText(t.next), "Nothing is scheduled.")),
+            panel("Recently run", rows(recent, t => whenText(t.last), "Nothing has run yet."))),
+    ];
+}
+
 /* ---------- Logs: this page's changes, runs and calls ---------- */
 const LOG_TYPES = { all: "All", change: "Changes", run: "Runs" };
 const TYPE_BADGES = { change: ["Change", "info"], run: ["Run", ""], call: ["Call", ""] };
@@ -554,9 +597,9 @@ function aboutPanel() {
             fact("New tasks' commands", a?.scripts),
             fact("Alert settings", a?.settings ? `${a.settings}/task-alerts.json (root only)` : ""),
             fact("Change records", a?.logs)),
-        a?.version && a.version !== VERSION ? banner("warn", "This page and its helper are different versions. Update Scheduled Tasks in Settings > Plugins.") : null,
+        a?.version && a.version !== VERSION ? banner("warn", "This page and its helper are different versions. Update Scheduled Tasks in Updates > Plugins.") : null,
         h("p", { class: "help" }, "Scheduled Tasks is installed, updated and removed in ",
-            h("a", { href: "#", onclick: e => { e.preventDefault(); cockpit.jump("/cockpit-settings/plugins") } }, "Settings > Plugins"),
+            h("a", { href: "#", onclick: e => { e.preventDefault(); cockpit.jump("/cockpit-settings/plugins") } }, "Updates > Plugins"),
             ". Removing it leaves your tasks running; it turns off failure alerts, which need its helper."));
 }
 function settingsPage() {
@@ -573,11 +616,11 @@ const openNetwork = page => cockpit.jump(`${NETWORK}/${page}`);
 const WEBHOOKS = "/cockpit-webhooks";
 const OLD_WEBHOOKS_LINK = /webhooks\.html$/.test(window.location.pathname);
 const BRAND = ["Scheduled Tasks", "tasks"];
-const NAV = [["tasks", "Tasks", "tasks"], ["logs", "Logs", "logs"], ["settings", "Settings", "settings"]];
-const pages = { tasks: tasksPage, logs: logsPage, settings: settingsPage };
+const NAV = [["overview", "Overview", "overview"], ["tasks", "Tasks", "tasks"], ["logs", "Logs", "logs"], ["settings", "Settings", "settings"]];
+const pages = { overview: overviewPage, tasks: tasksPage, logs: logsPage, settings: settingsPage };
 function loadPage() {
     if (state.admin !== true) return;
-    if (state.page === "tasks" || state.page === "settings") void loadTasks();
+    if (["overview", "tasks", "settings"].includes(state.page)) void loadTasks();
     if (state.page === "logs") void loadLogs();
     if (state.page === "settings") void loadAbout();
 }

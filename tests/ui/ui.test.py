@@ -107,7 +107,7 @@ window.stubSpawn = (argv, input) => {
     return "";
 };
 """ % VERSION
-PAGE_TITLES = {"index": ("Scheduled tasks", "Scheduled Tasks")}
+PAGE_TITLES = {"index": ("Overview", "Scheduled Tasks")}
 
 
 def shots(page, name, ready="h1", reload=True):
@@ -158,7 +158,7 @@ with tempfile.TemporaryDirectory() as folder:
         for n, (name, (heading, brand)) in enumerate(PAGE_TITLES.items()):
             page.goto(f"{base.replace('index.html', name + '.html')}?n={n}")
             page.wait_for_selector(f"h1:has-text('{heading}')", timeout=10000)
-            assert page.locator(".sidebar a").all_inner_texts() == ["Tasks", "Logs", "Settings"]
+            assert page.locator(".sidebar a").all_inner_texts() == ["Overview", "Tasks", "Logs", "Settings"]
             assert page.locator(f".topbar .brand:has-text('{brand}')").count() == 1
             page.wait_for_selector(".topbar .chip:has-text('Administrator')", timeout=10000)
             assert page.locator(f".topbar .brand:has-text('v{VERSION}')").count() == 1
@@ -168,7 +168,19 @@ with tempfile.TemporaryDirectory() as folder:
                 page.wait_for_selector(f"h1:text-is('{subtitle}')", timeout=10000)
                 shots(page, f"{name}-{sub}")
         # Scheduled tasks: owners, states and results show; actions line up; filters, output and the dialogs work.
-        page.goto(f"{base}?n=30")
+        # Overview: the summary tiles, what failed, what runs next and what ran last.
+        page.goto(f"{base}?n=29")
+        page.wait_for_selector(".tile:has-text('Scheduled tasks') >> text=7", timeout=10000)
+        assert page.locator(".tile:has-text('Failed') .tt").inner_text() == "1" and page.locator(".tile:has-text('Running now') .tt").inner_text() == "1"
+        assert page.locator(".tile:has-text('Disabled') .tt").inner_text() == "2"
+        assert page.locator(".banner >> text=YouTube shortcuts for tester").count() == 1
+        assert page.locator(".panel:has-text('Coming up') .ov-row").count() >= 3 and page.locator(".panel:has-text('Recently run') .ov-row").count() >= 3
+        shots(page, "overview", ready=".ov-cols")
+        page.click("button:text-is('See failed tasks')")
+        page.wait_for_selector(".seg button.on:has-text('Failed')", timeout=10000)
+        assert page.locator(".task-table tbody tr").count() == 1
+        page.click(".seg button:has-text('All')")
+        page.goto(f"{base}?n=30#/tasks")
         page.wait_for_selector(".task-table tr:has-text('Nightly photos') >> text=Managed by Cloud Sync", timeout=10000)
         assert page.locator(".task-table tr:has-text('Say hello') >> text=Disabled").count() == 1
         assert page.locator(".task-table tr:has-text('Discard unused') >> text=Disabled").count() == 1
@@ -251,7 +263,7 @@ with tempfile.TemporaryDirectory() as folder:
         assert page.input_value("input[aria-label='Cron schedule']") == "*/5 * * * *"
         shots(page, "tasks-edit-cron", ready="input[aria-label='Cron schedule']", reload=False)
         # A package timer's schedule can be changed, and restored.
-        page.goto(f"{base}?n=50")
+        page.goto(f"{base}?n=50#/tasks")
         page.click(".task-table tr:has-text('Discard unused') button:text-is('Schedule')")
         page.wait_for_selector(".modal >> text=Restore the package's schedule", timeout=10000)
         page.select_option(".modal select[aria-label='How often']", "daily")

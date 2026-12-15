@@ -479,3 +479,14 @@ h3.minor { font-size: 13px; margin: 4px 0 8px; }
 .about-row .mono { word-break: break-all; }
 .log-toolbar { display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; }
 .log-toolbar input[type=search] { width: 220px; }
+
+/* Overview */
+.ov-tiles { margin-bottom: 16px; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); }
+.tile .tt.big { font-size: 22px; font-weight: 600; margin: 2px 0; }
+.ov-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; align-items: start; }
+.ov-cols .panel { margin: 0; }
+.ov-table td.nowrap { white-space: nowrap; width: 1%; }
+.ov-table td.ov-status { width: 1%; white-space: nowrap; }
+.ov-row { cursor: pointer; }
+.ov-row:hover td { background: var(--panel-2); }
+.banner .btn { margin-left: 8px; }

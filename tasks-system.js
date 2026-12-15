@@ -9,7 +9,7 @@ const SYS = (() => {
             p.then(resolve, e => {
                 const message = (e && e.message) || String(e);
                 reject(new Error(e?.problem === "not-found" || /No such file/.test(message)
-                    ? "The Scheduled Tasks helper isn't installed. Reinstall Scheduled Tasks from Settings > Plugins." : message));
+                    ? "The Scheduled Tasks helper isn't installed. Reinstall Scheduled Tasks from Updates > Plugins." : message));
             });
         });
     }
