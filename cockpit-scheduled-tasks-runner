@@ -1,0 +1,1967 @@
+#!/usr/bin/python3 -I
+"""Scheduled Tasks for Cockpit: the root helper. Lists, runs and edits scheduled tasks (systemd timers and cron jobs),
+keeps their run history and failure alerts, and serves webhooks that start a command or a task. It takes requests
+as JSON on stdin, checks every value before use, and never runs a shell for the page."""
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import pwd
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+VERSION = "1.0.0"
+RUNNER = "/usr/local/sbin/cockpit-scheduled-tasks-runner"
+ETC = Path("/etc/cockpit-scheduled-tasks")
+STATE = Path("/var/lib/cockpit-scheduled-tasks")
+LOGS = Path("/var/log/cockpit-scheduled-tasks")
+RUN = Path("/run/cockpit-scheduled-tasks")
+RUN_ID = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{8}$")
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C.UTF-8"}
+# Where Settings kept all this before Scheduled Tasks became its own plugin (moved over once by "migrate").
+OLD_ETC = Path("/etc/cockpit-settings")
+OLD_STATE = Path("/var/lib/cockpit-settings")
+OLD_MARK = "# Managed by Cockpit Settings: Scheduled tasks."
+OLD_OVERRIDE = "cockpit-settings-schedule.conf"
+SETTINGS_CRON = Path("/etc/cron.d/cockpit-settings")  # Settings' automatic package updates, listed as its task
+OLD_UNITS = ("cockpit-settings-task-watch.timer", "cockpit-settings-task-watch.service", "cockpit-settings-webhooks.service")
+
+def ensure():
+    for d in (STATE, LOGS, RUN):
+        d.mkdir(parents=True, exist_ok=True, mode=0o750)
+        if d.is_symlink() or not d.is_dir():
+            raise RuntimeError(f"Unsafe managed directory: {d}")
+
+def write_json(path, value):
+    fd, name = tempfile.mkstemp(prefix=".tmp-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(value, f)
+            f.write("\n")
+        os.chmod(name, 0o600)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+def systemctl(*args):
+    try:
+        return subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+
+def osinfo():
+    data = {}
+    for line in Path("/etc/os-release").read_text().splitlines():
+        if "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            data[k] = v.strip().strip("\"'")
+    return {"id": data.get("ID", ""), "version": data.get("VERSION_ID", ""),
+            "name": data.get("PRETTY_NAME", "Unknown"), "host": os.uname().nodename}
+
+class HTTPSRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, url):
+        if urllib.parse.urlparse(url).scheme != "https":
+            raise RuntimeError("Refusing a non-HTTPS redirect.")
+        return super().redirect_request(req, fp, code, msg, headers, url)
+
+# ---------- Scheduled tasks: systemd timers and cron jobs ----------
+# New tasks are systemd timers: cockpit-task-NAME.timer runs cockpit-task-NAME.service, which
+# runs the command kept in /etc/cockpit-scheduled-tasks/tasks/NAME.sh as the chosen account, so its
+# output is in the journal. Timers and cron jobs from packages and plugins can be run, paused
+# and resumed but not edited; each account's own crontab can also be edited.
+TASK_PREFIX = "cockpit-task-"
+TASK_UNITS = Path("/etc/systemd/system")
+TASK_SCRIPTS = ETC / "tasks"
+TASK_MARK = "# Managed by Cockpit Scheduled Tasks."
+TASK_STATE = STATE / "tasks.json"
+CRONTAB_DIR = Path("/var/spool/cron/crontabs")
+SYSTEM_CRON = Path("/etc/crontab")
+CRON_D = Path("/etc/cron.d")
+PAUSED_MARK = "#cockpit-paused# "
+TASK_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+TASK_ALERTS = ETC / "task-alerts.json"
+WATCH_UNIT = "cockpit-scheduled-tasks-watch"
+TIME_LIMITS = (0, 15, 30, 60, 120, 360, 720, 1440)      # minutes; 0 = no limit
+RANDOM_DELAYS = (0, 1, 5, 15, 30, 60)                   # minutes
+INVOCATION_RE = re.compile(r"[0-9a-f]{32}")
+USER_TIMER_RE = re.compile(r"[A-Za-z0-9:_.@\\-]{1,200}\.timer")
+ENV_LINE_RE = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+CRON_MACROS = {"@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *", "@monthly": "0 0 1 * *", "@weekly": "0 0 * * 0",
+               "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@hourly": "0 * * * *"}
+CRON_NAMES = {name: n for n, name in enumerate(["sun", "mon", "tue", "wed", "thu", "fri", "sat"])}
+CRON_NAMES.update({name: n for n, name in enumerate(
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)})
+DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+# Tasks that belong to a plugin: who owns them and where they are edited.
+PLUGIN_TASKS = [
+    (re.compile(r"cockpit-media-youtube@(.+)\.timer$"), "Media Manager", "YouTube shortcuts for {0}", "/disk-usage/youtube"),
+    (re.compile(r"cockpit-media-tvshows@(.+)\.timer$"), "Media Manager", "TV Shows check for {0}", "/disk-usage/tvshows"),
+]
+
+
+def tool(argv, text=None, timeout=30):
+    """Run a command with the helper's fixed environment."""
+    return subprocess.run(argv, input=text, capture_output=True, text=True, timeout=timeout, env=ENV)
+
+
+def has_systemd():
+    return Path("/run/systemd/system").is_dir()
+
+
+def task_state():
+    try:
+        data = json.loads(TASK_STATE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_task_state(data):
+    ensure()
+    write_json(TASK_STATE, data)
+
+
+def task_id(*parts):
+    return ":".join(parts)
+
+
+# --- cron schedules ---
+
+def cron_field(text, low, high):
+    """The values a cron field allows: lists, ranges, steps and names."""
+    values = set()
+    for part in text.lower().split(","):
+        base, slash, step_text = part.partition("/")
+        step = 1
+        if slash:
+            if not step_text.isdigit() or int(step_text) < 1:
+                raise ValueError(f"bad step in {text}")
+            step = int(step_text)
+        def value(word):
+            number = CRON_NAMES.get(word, int(word) if word.isdigit() else None)
+            if number is None or not low <= number <= high:
+                raise ValueError(f"bad value in {text}")
+            return number
+        if base == "*":
+            start, end = low, high
+        elif "-" in base:
+            start, end = (value(w) for w in base.split("-", 1))
+            if start > end:
+                raise ValueError(f"bad range in {text}")
+        else:
+            start = value(base)
+            end = high if slash else start
+        values.update(range(start, end + 1, step))
+    return values
+
+
+def cron_parse(expr):
+    """The five cron fields as sets, and whether day of month and weekday were both restricted."""
+    expr = CRON_MACROS.get(expr.strip().lower(), expr)
+    fields = expr.split()
+    if len(fields) != 5:
+        raise ValueError("A cron schedule has five fields: minute hour day month weekday.")
+    minute, hour, dom, month, dow = fields
+    weekdays = {d % 7 for d in cron_field(dow, 0, 7)}
+    return (cron_field(minute, 0, 59), cron_field(hour, 0, 23), cron_field(dom, 1, 31), cron_field(month, 1, 12),
+            weekdays, not dom.startswith("*") and not dow.startswith("*"), dom.startswith("*"), dow.startswith("*"))
+
+
+def cron_next(expr, after, count=1):
+    """The next run times (local) of a cron schedule after a local datetime."""
+    minutes, hours, doms, months, weekdays, either, dom_any, dow_any = cron_parse(expr)
+    found, day = [], after.date()
+    start = after.replace(second=0, microsecond=0) + datetime.timedelta(minutes=1)
+    for _ in range(366 * 5):
+        if day.month in months:
+            dom_ok, dow_ok = day.day in doms, (day.isoweekday() % 7) in weekdays
+            if (dom_ok or dow_ok) if either else (dom_ok and dow_ok) if not (dom_any and dow_any) else True:
+                for hour in sorted(hours):
+                    for minute in sorted(minutes):
+                        moment = datetime.datetime(day.year, day.month, day.day, hour, minute)
+                        if moment >= start:
+                            found.append(moment)
+                            if len(found) == count:
+                                return found
+        day += datetime.timedelta(days=1)
+    return found
+
+
+def cron_describe(expr):
+    expr = expr.strip()
+    macro = {"@hourly": "Hourly", "@daily": "Daily at 00:00", "@midnight": "Daily at 00:00", "@weekly": "Weekly on Sun at 00:00",
+             "@monthly": "Monthly on day 1 at 00:00", "@yearly": "Yearly on 1 Jan", "@annually": "Yearly on 1 Jan",
+             "@reboot": "At startup"}.get(expr.lower())
+    if macro:
+        return macro
+    fields = expr.split()
+    if len(fields) != 5:
+        return expr
+    minute, hour, dom, month, dow = fields
+    if minute.startswith("*/") and hour == dom == month == dow == "*":
+        return f"Every {minute[2:]} minutes"
+    if minute.isdigit() and hour == dom == month == dow == "*":
+        return f"Hourly at :{int(minute):02d}"
+    if minute.isdigit() and hour.startswith("*/") and dom == month == dow == "*":
+        return f"Every {hour[2:]} hours at :{int(minute):02d}"
+    if minute.isdigit() and hour.isdigit() and month == "*":
+        at = f"{int(hour):02d}:{int(minute):02d}"
+        if dom == dow == "*":
+            return f"Daily at {at}"
+        if dom == "*" and re.fullmatch(r"[0-7a-z,-]+", dow.lower()):
+            try:
+                names = ", ".join(DAYS[d % 7] for d in sorted({d % 7 for d in cron_field(dow, 0, 7)}))
+                return f"Weekly on {names} at {at}"
+            except ValueError:
+                return expr
+        if dow == "*" and dom.isdigit():
+            return f"Monthly on day {int(dom)} at {at}"
+    return expr
+
+
+def epoch(moment):
+    return int(time.mktime(moment.timetuple())) if moment else None
+
+
+# --- cron files ---
+
+def cron_lines(text, source, owner):
+    """Jobs in a cron file: system files name the account on each line; crontabs don't."""
+    jobs, env, comment, seen, block = [], {}, "", {}, 0
+    for number, raw in enumerate(text.splitlines()):
+        line, paused = raw.strip(), False
+        if owner and line.startswith(PAUSED_MARK.strip()):
+            line, paused = line[len(PAUSED_MARK.strip()):].strip(), True
+        if not line:
+            comment, block = "", 0
+            continue
+        if line.startswith("#"):
+            comment, block = line.lstrip("# ").strip(), block + 1
+            continue
+        match = ENV_LINE_RE.match(line)
+        if match and not re.match(r"[@*0-9]", line):
+            env[match[1]] = match[2].strip().strip('"').strip("'")
+            continue
+        fields = line.split(None, 1 if line.startswith("@") else 5)
+        if line.startswith("@"):
+            if len(fields) < 2:
+                continue
+            schedule, rest = fields[0], fields[1]
+        else:
+            if len(fields) < 6:
+                continue
+            schedule, rest = " ".join(fields[:5]), fields[5]
+        user = owner
+        if not owner:
+            parts = rest.split(None, 1)
+            if len(parts) < 2:
+                continue
+            user, rest = parts
+        digest = hashlib.sha1(raw.encode()).hexdigest()[:12]
+        seen[digest] = seen.get(digest, 0) + 1
+        # A single comment line right above a job names it (Cloud Sync writes them); longer
+        # comment blocks are explanations or examples.
+        jobs.append({"line": number, "raw": raw, "schedule": schedule, "user": user, "command": rest,
+                     "comment": comment if block == 1 and len(comment) <= 80 else "", "env": dict(env), "paused": paused,
+                     "id": task_id("crontab" if owner else "cron", owner or str(source), digest, str(seen[digest]))})
+        comment, block = "", 0
+    return jobs
+
+
+def cron_name(job):
+    if job["comment"]:
+        return job["comment"]
+    folder = re.search(r"run-parts\s+(?:--\S+\s+)*(/etc/cron\.(\w+))", job["command"])
+    if folder:
+        return f"{folder[2].capitalize()} scripts in {folder[1]}"
+    return re.sub(r"\s+", " ", job["command"])[:70]
+
+
+def crontab_users():
+    try:
+        return sorted(p.name for p in CRONTAB_DIR.iterdir() if p.is_file() and not p.name.startswith("."))
+    except OSError:
+        return []
+
+
+def read_crontab(user):
+    done = tool(["crontab", "-l", "-u", user])
+    return done.stdout if done.returncode == 0 else ""
+
+
+def cron_files():
+    files = [SYSTEM_CRON] if SYSTEM_CRON.is_file() else []
+    try:
+        # cron ignores files in cron.d whose names contain anything but letters, digits, - and _.
+        files += sorted(p for p in CRON_D.iterdir() if p.is_file() and re.fullmatch(r"[A-Za-z0-9_-]+", p.name))
+    except OSError:
+        pass
+    return files
+
+
+def cron_tasks(now):
+    tasks = []
+    for path in cron_files():
+        try:
+            text = path.read_text(errors="replace")
+        except OSError:
+            continue
+        for job in cron_lines(text, path, None):
+            owner, link, name = None, None, cron_name(job)
+            if path.parent == CRON_D and not job["comment"] and "run-parts" not in job["command"]:
+                name = path.name  # a package's cron file, named after the package
+            if path == SETTINGS_CRON:
+                owner, link, name = "Settings", "/cockpit-settings/schedule", "Automatic package updates"
+            elif path.name == "cloud-sync":
+                owner, link = "Cloud Sync", "/cloud-sync"
+            tasks.append(cron_task(job, now, owner, link, name, str(path), editable=False))
+    for user in crontab_users():
+        for job in cron_lines(read_crontab(user), None, user):
+            tasks.append(cron_task(job, now, None, None, cron_name(job), f"crontab of {user}", editable=True))
+    return tasks
+
+
+def cron_task(job, now, owner, link, name, source, editable):
+    try:
+        upcoming = [] if job["paused"] or job["schedule"].lower() == "@reboot" else cron_next(job["schedule"], now)
+        valid = True
+    except ValueError:
+        upcoming, valid = [], False
+    scripts, anacron = [], False
+    folder = re.search(r"run-parts\s+(?:--\S+\s+)*(/etc/cron\.\w+)", job["command"])
+    if folder:
+        try:
+            scripts = sorted(p.name for p in Path(folder[1]).iterdir()
+                             if p.is_file() and os.access(p, os.X_OK) and re.fullmatch(r"[A-Za-z0-9_-]+", p.name))
+        except OSError:
+            pass
+        # Debian's lines say "test -x /usr/sbin/anacron ||": with anacron installed, it runs the folder instead.
+        anacron = "anacron" in job["command"] and Path("/usr/sbin/anacron").exists()
+    return {"id": job["id"], "kind": "cron", "name": name[:120], "description": job["comment"][:200],
+            "scripts": scripts[:100], "anacron": anacron,
+            "command": job["command"][:2000], "user": job["user"], "schedule": job["schedule"],
+            "when": cron_describe(job["schedule"]) if valid else f"{job['schedule']} (not understood)",
+            "next": epoch(upcoming[0]) if upcoming else None, "last": None, "result": None,
+            "enabled": not job["paused"], "paused": job["paused"], "owner": owner, "link": link, "source": source, "createdHere": False,
+            "can": {"run": has_systemd(), "pause": editable, "edit": editable, "delete": editable, "output": has_systemd(),
+                    "stop": has_systemd()}}
+
+
+# --- systemd timers ---
+
+def user_scope(user):
+    return ["--user", "-M", f"{user}@"]
+
+
+def unit_properties(units, props, scope=()):
+    if not units:
+        return {}
+    done = tool(["systemctl", *scope, "show", "--timestamp=unix", "--no-pager", "-p", ",".join(props), *units], timeout=60)
+    blocks, current = [], {}
+    for line in done.stdout.splitlines() + [""]:
+        if not line:
+            if current:
+                blocks.append(current)
+            current = {}
+            continue
+        key, _, value = line.partition("=")
+        current[key] = f"{current[key]}\n{value}" if key in current else value  # Timers* repeat per entry
+    return {b.get("Id"): b for b in blocks if b.get("Id")}
+
+
+def unix_time(value):
+    match = re.fullmatch(r"@(\d+)", (value or "").strip())
+    return int(match[1]) if match and int(match[1]) > 0 else None
+
+
+def calendar_text(value):
+    calendars = re.findall(r"OnCalendar=([^;]+?)\s*;", value or "")
+    monotonic = re.findall(r"(On[A-Za-z]+USec)=([^;]+?)\s*;", value or "")
+    return calendars, monotonic
+
+
+def calendar_describe(expr):
+    expr = expr.strip()
+    hours = re.fullmatch(r"\*-\*-\* (\d{2}(?:,\d{2})+):(\d{2}):00", expr)
+    if hours:
+        return "Daily at " + ", ".join(f"{h}:{hours[2]}" for h in hours[1].split(","))
+    match = re.fullmatch(r"(?:([A-Z][a-z]{2}(?:[,.][A-Z][a-z]{2})*) )?\*-\*-(\*|\d{2}) (\*|\d{2}(?:/\d+)?):(\d{2}(?:/\d+)?):00", expr)
+    if not match:
+        return expr
+    days, dom, hour, minute = match.groups()
+    if hour == "*" and "/" in minute and minute.startswith("00/") and not days and dom == "*":
+        return f"Every {int(minute[3:])} minutes"
+    if hour == "*" and minute.isdigit() and not days and dom == "*":
+        return f"Hourly at :{minute}"
+    if "/" in hour and hour.startswith("00/") and minute.isdigit() and not days and dom == "*":
+        return f"Every {int(hour[3:])} hours at :{minute}"
+    if hour.isdigit() and minute.isdigit():
+        at = f"{hour}:{minute}"
+        if days and dom == "*":
+            return f"Weekly on {days.replace(',', ', ')} at {at}"
+        if dom != "*" and not days:
+            return f"Monthly on day {int(dom)} at {at}"
+        if dom == "*" and not days:
+            return f"Daily at {at}"
+    return expr
+
+
+def monotonic_describe(name, value):
+    return {"OnBootUSec": f"{value} after startup", "OnStartupUSec": f"{value} after startup",
+            "OnUnitActiveUSec": f"Every {value}", "OnUnitInactiveUSec": f"{value} after the last run ends",
+            "OnActiveUSec": f"{value} after the timer starts"}.get(name, f"{name}={value}")
+
+
+def task_options(name):
+    """The extra settings of a task made here, read back from its own unit files."""
+    options = {"timeLimit": 0, "randomDelay": 0, "workdir": "", "env": []}
+    try:
+        service = (TASK_UNITS / f"{TASK_PREFIX}{name}.service").read_text()
+        timer = (TASK_UNITS / f"{TASK_PREFIX}{name}.timer").read_text()
+    except OSError:
+        return options
+    if m := re.search(r"^RuntimeMaxSec=(\d+)min$", service, re.M):
+        options["timeLimit"] = int(m[1])
+    if m := re.search(r"^RandomizedDelaySec=(\d+)min$", timer, re.M):
+        options["randomDelay"] = int(m[1])
+    if (m := re.search(r"^WorkingDirectory=(.+)$", service, re.M)) and m[1] != "~":
+        options["workdir"] = m[1]
+    for m in re.finditer(r'^Environment="((?:[^"\\]|\\.)*)"$', service, re.M):
+        options["env"].append(re.sub(r"\\(.)", r"\1", m[1]).replace("%%", "%"))
+    return options
+
+
+OVERRIDE_NAME = "cockpit-scheduled-tasks-schedule.conf"
+
+
+def override_delay(path):
+    try:
+        m = re.search(r"^RandomizedDelaySec=(\d+)min$", path.read_text(), re.M)
+        return int(m[1]) if m else 0
+    except OSError:
+        return 0
+
+
+def schedule_override(task, request):
+    """A package timer's new schedule, as a drop-in that replaces its triggers. Package upgrades keep it."""
+    calendar = calendar_preview(calendar_for(request.get("schedule") or {}))["calendar"]
+    delay = request.get("randomDelay", 0)
+    if delay not in RANDOM_DELAYS:
+        raise RuntimeError("Choose a random delay from the list.")
+    folder = TASK_UNITS / f"{task['unit']}.d"
+    folder.mkdir(exist_ok=True, mode=0o755)
+    # Empty assignments clear the package's own triggers first.
+    (folder / OVERRIDE_NAME).write_text(
+        f"{TASK_MARK} Schedule changed from Scheduled tasks; remove this file to restore the package's schedule.\n"
+        "[Timer]\nOnCalendar=\nOnActiveSec=\nOnBootSec=\nOnStartupSec=\nOnUnitActiveSec=\nOnUnitInactiveSec=\n"
+        f"OnCalendar={calendar}\nRandomizedDelaySec={delay}min\n")
+    tool(["systemctl", "daemon-reload"])
+    if task["enabled"]:
+        tool(["systemctl", "restart", task["unit"]])
+    log_change(f"changed the schedule of {task['name']}",
+               f"{task['unit']}: {task['when']} -> {calendar_describe(calendar) or calendar}"
+               + (f", up to {delay} minutes' random delay" if delay else "") + f".\nOverride: {folder / OVERRIDE_NAME}")
+    return {"saved": task["name"]}
+
+
+def restore_schedule(identifier):
+    task = find_task(identifier)
+    path = TASK_UNITS / f"{task.get('unit', '')}.d" / OVERRIDE_NAME
+    if task["kind"] != "timer" or not path.exists():
+        raise RuntimeError("This task's schedule hasn't been changed here.")
+    path.unlink()
+    try:
+        path.parent.rmdir()
+    except OSError:
+        pass
+    tool(["systemctl", "daemon-reload"])
+    if task["enabled"]:
+        tool(["systemctl", "restart", task["unit"]])
+    log_change(f"restored the package's schedule of {task['name']}", f"Removed {path}.")
+    return {"restored": task["name"]}
+
+
+def timer_tasks():
+    if not has_systemd():
+        return []
+    listed = json.loads(tool(["systemctl", "list-timers", "--all", "--output=json", "--no-pager"]).stdout or "[]")
+    files = json.loads(tool(["systemctl", "list-unit-files", "--type=timer", "--output=json", "--no-pager"]).stdout or "[]")
+    names = {t["unit"] for t in listed if isinstance(t, dict) and t.get("unit")}
+    names |= {f["unit_file"] for f in files if isinstance(f, dict) and not f.get("unit_file", "").endswith("@.timer")}
+    names |= {n for n in task_state().get("paused", {}) if ":" not in n}
+    names = sorted(n for n in names if n.endswith(".timer"))
+    timers = unit_properties(names, ["Id", "Description", "Unit", "TimersCalendar", "TimersMonotonic", "UnitFileState",
+                                     "ActiveState", "LastTriggerUSec", "Persistent", "LoadState"])
+    services = unit_properties(sorted({t.get("Unit") for t in timers.values() if t.get("Unit")}),
+                               ["Id", "Description", "ExecStart", "Result", "User", "ActiveState", "ExecMainStatus",
+                                "ExecMainStartTimestamp"])
+    nexts = {t["unit"]: t.get("next") for t in listed if isinstance(t, dict)}
+    paused = task_state().get("paused", {})
+    tasks = []
+    for name in names:
+        timer = timers.get(name)
+        if not timer or timer.get("LoadState") not in ("loaded", None):
+            continue
+        service = services.get(timer.get("Unit"), {})
+        calendars = calendar_text(timer.get("TimersCalendar"))[0]
+        monotonic = calendar_text(timer.get("TimersMonotonic"))[1]
+        when = [calendar_describe(c) for c in calendars] + [monotonic_describe(*m) for m in monotonic]
+        created = name.startswith(TASK_PREFIX)
+        owner, link, title = None, None, (service.get("Description") or timer.get("Description") or name)
+        for pattern, plugin, label, route in PLUGIN_TASKS:
+            match = pattern.fullmatch(name)
+            if match:
+                owner, link, title = plugin, route, label.format(match[1])
+        if name == f"{WATCH_UNIT}.timer":
+            owner, link, title = "Scheduled Tasks", "#/tasks", "Failure alerts check"
+        # Package timers: their schedule can be changed with a systemd override, which upgrades keep.
+        override = TASK_UNITS / f"{name}.d" / OVERRIDE_NAME
+        schedule_editable = not created and not owner
+        state = timer.get("UnitFileState", "")
+        enabled = timer.get("ActiveState") == "active" and name not in paused
+        command = ""
+        match = re.search(r"argv\[\]=([^;]*);", service.get("ExecStart", ""))
+        if match:
+            command = match[1].strip()
+        if created:
+            script = TASK_SCRIPTS / f"{name[len(TASK_PREFIX):-len('.timer')]}.sh"
+            try:
+                command = script.read_text().split("\n", 2)[2].rstrip("\n") if script.is_file() else command
+            except (OSError, IndexError):
+                pass
+        result = service.get("Result")
+        # The last run: by the timer, or started by hand (Run now), whichever is later.
+        last = max(filter(None, [unix_time(timer.get("LastTriggerUSec")), unix_time(service.get("ExecMainStartTimestamp"))]), default=None)
+        tasks.append({
+            "id": task_id("timer", name), "kind": "timer", "name": title[:120], "unit": name,
+            "description": (timer.get("Description") or "")[:200] if created else "",
+            "command": command[:2000], "user": service.get("User") or "root",
+            "schedule": "; ".join(calendars + [f"{m[0]}={m[1]}" for m in monotonic]),
+            "when": "; ".join(when) or "Started by another unit",
+            "next": (nexts.get(name) // 1000000) if isinstance(nexts.get(name), int) and nexts.get(name) else None,
+            "last": last,
+            "result": "running" if service.get("ActiveState") == "activating"
+                      else None if not last
+                      else "success" if result == "success" else "failed" if result else None,
+            "enabled": enabled, "paused": name in paused, "owner": None if created else owner, "link": link,
+            "source": f"{TASK_UNITS}/{name}" if created else name, "createdHere": created,
+            "persistent": timer.get("Persistent") == "yes",
+            "options": task_options(name[len(TASK_PREFIX):-len(".timer")]) if created else None,
+            "scheduleOnly": schedule_editable, "customized": override.exists(),
+            "randomDelay": override_delay(override) if override.exists() else 0,
+            "can": {"run": True, "pause": state in ("enabled", "disabled") or name in paused,
+                    "edit": created or schedule_editable, "delete": created, "output": True, "stop": True},
+        })
+    return tasks
+
+
+def user_managers():
+    """Accounts whose own systemd is running (logged in, or set to linger)."""
+    users = []
+    try:
+        for entry in sorted(Path("/run/user").iterdir()):
+            if entry.name.isdigit() and (entry / "systemd/private").exists():
+                try:
+                    users.append(pwd.getpwuid(int(entry.name)).pw_name)
+                except KeyError:
+                    pass
+    except OSError:
+        pass
+    return users
+
+
+def user_timer_tasks():
+    """Timers that accounts keep in their own systemd (systemctl --user), such as rootless Podman's."""
+    tasks = []
+    for user in user_managers():
+        scope = user_scope(user)
+        listed = tool(["systemctl", *scope, "list-timers", "--all", "--output=json", "--no-pager"], timeout=30)
+        try:
+            listed = json.loads(listed.stdout or "[]")
+        except ValueError:
+            continue
+        files = tool(["systemctl", *scope, "list-unit-files", "--type=timer", "--output=json", "--no-pager"], timeout=30)
+        try:
+            files = json.loads(files.stdout or "[]")
+        except ValueError:
+            files = []
+        names = {t.get("unit") for t in listed if isinstance(t, dict)}
+        # Installed but switched-off timers (paused here), which systemd doesn't keep loaded. Only the account's own.
+        paused = {k.split(":", 1)[1] for k in task_state().get("paused", {}) if k.startswith(f"{user}:")}
+        names |= {f.get("unit_file") for f in files if isinstance(f, dict) and f.get("state") == "enabled"} | paused
+        names = sorted(n for n in names if n and USER_TIMER_RE.fullmatch(n))
+        timers = unit_properties(names, ["Id", "Description", "Unit", "TimersCalendar", "TimersMonotonic", "UnitFileState",
+                                         "ActiveState", "LastTriggerUSec"], scope)
+        services = unit_properties(sorted({t.get("Unit") for t in timers.values() if t.get("Unit")}),
+                                   ["Id", "Description", "ExecStart", "Result", "ActiveState", "ExecMainStartTimestamp"], scope)
+        nexts = {t["unit"]: t.get("next") for t in listed if isinstance(t, dict)}
+        for name in names:
+            timer = timers.get(name, {})
+            service = services.get(timer.get("Unit"), {})
+            calendars = calendar_text(timer.get("TimersCalendar"))[0]
+            monotonic = calendar_text(timer.get("TimersMonotonic"))[1]
+            when = [calendar_describe(c) for c in calendars] + [monotonic_describe(*m) for m in monotonic]
+            command = (re.search(r"argv\[\]=([^;]*);", service.get("ExecStart", "")) or [None, ""])[1].strip()
+            last = max(filter(None, [unix_time(timer.get("LastTriggerUSec")), unix_time(service.get("ExecMainStartTimestamp"))]), default=None)
+            state = timer.get("UnitFileState", "")
+            tasks.append({
+                "id": task_id("usertimer", user, name), "kind": "usertimer", "unit": name,
+                "name": (service.get("Description") or timer.get("Description") or name)[:120], "description": "",
+                "command": command[:2000], "user": user, "schedule": "; ".join(calendars + [f"{m[0]}={m[1]}" for m in monotonic]),
+                "when": "; ".join(when) or "Started by another unit",
+                "next": (nexts.get(name) // 1000000) if isinstance(nexts.get(name), int) and nexts.get(name) else None,
+                "last": last,
+                "result": "running" if service.get("ActiveState") == "activating" else None if not last
+                          else "success" if service.get("Result") == "success" else "failed" if service.get("Result") else None,
+                "enabled": timer.get("ActiveState") == "active" and name not in paused, "paused": name in paused,
+                "owner": None, "link": None, "source": f"{user}'s own systemd", "createdHere": False,
+                "can": {"run": True, "pause": state in ("enabled", "disabled") or name in paused, "edit": False, "delete": False,
+                        "output": True, "stop": True},
+            })
+    return tasks
+
+
+def task_accounts():
+    accounts = ["root"]
+    for entry in pwd.getpwall():
+        if 1000 <= entry.pw_uid < 60000 and not entry.pw_shell.endswith(("nologin", "false")):
+            accounts.append(entry.pw_name)
+    return accounts
+
+
+def list_tasks():
+    now = datetime.datetime.now()
+    tasks = timer_tasks() + (user_timer_tasks() if has_systemd() else []) + cron_tasks(now)
+    runs = task_state().get("runs", {})
+    for task in tasks:
+        run = runs.get(task["id"])
+        if run and task["kind"] == "cron":
+            task["last"], task["result"] = run.get("at"), run_result(run.get("unit"))
+    alerts = alert_settings()
+    return {"tasks": tasks, "accounts": task_accounts(), "systemd": has_systemd(),
+            "cron": bool(cron_files()) or CRONTAB_DIR.is_dir(), "timezone": server_timezone(),
+            "alerts": {"enabled": alerts["enabled"], "url": alerts["url"], "hasToken": bool(alerts["token"])}}
+
+
+def server_timezone():
+    zone = tool(["timedatectl", "show", "-p", "Timezone", "--value"], timeout=10).stdout.strip() if shutil.which("timedatectl") else ""
+    if not zone:
+        try:
+            zone = Path("/etc/timezone").read_text().strip()
+        except OSError:
+            try:
+                zone = os.readlink("/etc/localtime").split("zoneinfo/", 1)[1]
+            except (OSError, IndexError):
+                zone = ""
+    return zone if re.fullmatch(r"[A-Za-z0-9_+/-]{1,64}", zone or "") else "UTC"
+
+
+def run_result(unit):
+    """How a Run now went: from systemd while the unit is known, else from its journal (systemd
+    forgets finished one-off runs)."""
+    if not unit:
+        return None
+    props = unit_properties([unit], ["Id", "Result", "ActiveState", "LoadState"]).get(unit, {})
+    if props.get("ActiveState") in ("active", "activating"):
+        return "running"
+    if props.get("LoadState") == "loaded" and props.get("Result"):
+        return "success" if props["Result"] == "success" else "failed"
+    tail = tool(["journalctl", "-u", unit, "-n", "20", "--no-pager", "-o", "cat"], timeout=30).stdout
+    if "Failed with result" in tail or re.search(r"status=[1-9]", tail):
+        return "failed"
+    return "success" if "Deactivated successfully" in tail or "Succeeded" in tail else None
+
+
+def find_task(identifier):
+    for task in list_tasks()["tasks"]:
+        if task["id"] == identifier:
+            return task
+    raise RuntimeError("That task no longer exists. Reload the list.")
+
+
+# --- actions ---
+
+def acting_user():
+    """The Cockpit account behind this administrative request, for the change log."""
+    name = os.environ.get("SUDO_USER")
+    if not name and os.environ.get("PKEXEC_UID", "").isdigit():
+        try:
+            name = pwd.getpwuid(int(os.environ["PKEXEC_UID"])).pw_name
+        except KeyError:
+            name = None
+    return name or "an administrator"
+
+
+def log_change(action, details, area="Scheduled tasks"):
+    """Record a change, with who made it (shown in Settings' Logs)."""
+    ensure()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ident = now.strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
+    user = acting_user()
+    record = {"id": ident, "action": f"{area}: {action}", "started": now.isoformat(), "finished": now.isoformat(),
+              "status": "ok", "user": user}
+    with open(LOGS / (ident + ".log"), "x", encoding="utf-8") as log:
+        os.chmod(LOGS / (ident + ".log"), 0o600)
+        log.write(f"{action}\nBy: {user}\nAt: {now.astimezone().isoformat(timespec='seconds')}\n\n{details.rstrip()}\n")
+    write_json(LOGS / (ident + ".json"), record)
+
+
+def task_service(task):
+    """The service a task runs, and the systemctl scope it lives in."""
+    if task["kind"] == "timer":
+        return unit_properties([task["unit"]], ["Id", "Unit"]).get(task["unit"], {}).get("Unit") or task["unit"][:-6] + ".service", ()
+    if task["kind"] == "usertimer":
+        scope = user_scope(task["user"])
+        return unit_properties([task["unit"]], ["Id", "Unit"], scope).get(task["unit"], {}).get("Unit") or task["unit"][:-6] + ".service", scope
+    return task_state().get("runs", {}).get(task["id"], {}).get("unit"), ()
+
+
+def task_run(identifier):
+    task = find_task(identifier)
+    if not task["can"]["run"]:
+        raise RuntimeError("This task can't be run from here.")
+    if task["kind"] == "usertimer":
+        service, scope = task_service(task)
+        done = tool(["systemctl", *scope, "start", "--no-block", service])
+        if done.returncode:
+            raise RuntimeError(done.stderr.strip() or "systemd refused to start it.")
+        log_change(f"ran {task['name']}", f"Started {service} for {task['user']}.")
+        return {"started": service}
+    if task["kind"] == "timer":
+        service = unit_properties([task["unit"]], ["Id", "Unit"]).get(task["unit"], {}).get("Unit")
+        done = tool(["systemctl", "start", "--no-block", service or task["unit"].replace(".timer", ".service")])
+        if done.returncode:
+            raise RuntimeError(done.stderr.strip() or "systemd refused to start it.")
+        log_change(f"ran {task['name']}", f"Started {service}.")
+        return {"started": service}
+    entry = next(j for j in cron_entries() if j["id"] == identifier)
+    unit = f"cockpit-task-run-{hashlib.sha1(identifier.encode()).hexdigest()[:10]}-{int(time.time())}"
+    argv = ["systemd-run", "--unit", unit, "--collect", "--quiet", "--uid", entry["user"],
+            "--property", "WorkingDirectory=~"]
+    env = {"SHELL": "/bin/sh", "PATH": "/usr/bin:/bin", **entry["env"]}
+    for key, value in env.items():
+        argv += ["--setenv", f"{key}={value}"]
+    command = entry["command"]
+    if "%" in command:  # cron turns the first unescaped % into the start of standard input
+        command = re.split(r"(?<!\\)%", command, 1)[0]
+    done = tool(argv + ["/bin/sh", "-c", command.replace("\\%", "%")])
+    if done.returncode:
+        raise RuntimeError(done.stderr.strip() or "systemd-run refused to start it.")
+    data = task_state()
+    before = data.setdefault("runs", {}).get(identifier, {})
+    units = ([f"{unit}.service"] + [u for u in before.get("units", [before.get("unit")]) if u])[:10]
+    data["runs"][identifier] = {"unit": f"{unit}.service", "at": int(time.time()), "units": units}
+    save_task_state(data)
+    log_change(f"ran {task['name']}", f"Ran the cron job once as {entry['user']} in {unit}.service:\n{entry['command']}")
+    return {"started": f"{unit}.service"}
+
+
+def task_stop(identifier):
+    task = find_task(identifier)
+    service, scope = task_service(task)
+    if not service:
+        raise RuntimeError("This task hasn't been started from here, so there is nothing to stop.")
+    done = tool(["systemctl", *scope, "stop", service], timeout=120)
+    if done.returncode:
+        raise RuntimeError(done.stderr.strip() or "systemd couldn't stop it.")
+    log_change(f"stopped {task['name']}", f"Stopped {service}.")
+    return {"stopped": service}
+
+
+def journal_entries(task):
+    """The journal of a task's runs, oldest first, as (time, invocation, fields)."""
+    fields = "MESSAGE,INVOCATION_ID,USER_INVOCATION_ID,_SYSTEMD_INVOCATION_ID,JOB_TYPE,JOB_RESULT,EXIT_CODE,EXIT_STATUS,_UID"
+    if task["kind"] == "usertimer":
+        service, _ = task_service(task)
+        uid = str(pwd.getpwnam(task["user"]).pw_uid)
+        matches = [f"_UID={uid}", f"_SYSTEMD_USER_UNIT={service}", "+", f"USER_UNIT={service}", f"_UID={uid}",
+                   "+", f"USER_UNIT={service}", "_UID=0"]
+        units = [service]
+    else:
+        service, _ = task_service(task)
+        if task["kind"] == "cron":
+            run = task_state().get("runs", {}).get(task["id"], {})
+            units = [u for u in run.get("units", [run.get("unit")]) if u]
+        else:
+            units = [service]
+        if not units:
+            return [], []
+        matches = [arg for u in units for arg in ("-u", u)]
+    done = tool(["journalctl", "--no-pager", "-o", "json", "-n", "4000", f"--output-fields={fields}", *matches], timeout=60)
+    entries = []
+    for line in done.stdout.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        message = e.get("MESSAGE")
+        if isinstance(message, list):
+            message = bytes(b for b in message if isinstance(b, int)).decode("utf-8", "replace")
+        e["MESSAGE"] = message or ""
+        invocation = e.get("INVOCATION_ID") or e.get("USER_INVOCATION_ID") or e.get("_SYSTEMD_INVOCATION_ID") or ""
+        entries.append((int(e.get("__REALTIME_TIMESTAMP", 0)) / 1e6, invocation, e))
+    return entries, units
+
+
+def run_history(entries, limit=10):
+    """Each run of the unit, newest first: when it started and ended, how it went and its exit code."""
+    runs = {}
+    for at, invocation, e in entries:
+        if not invocation:
+            continue
+        run = runs.setdefault(invocation, {"id": invocation, "start": at, "end": at, "result": None, "exit": None, "lines": 0})
+        run["end"] = max(run["end"], at)
+        message = e["MESSAGE"]
+        if e.get("EXIT_STATUS") not in (None, "") and e.get("EXIT_CODE") == "exited":
+            run["exit"] = e["EXIT_STATUS"]
+        if e.get("JOB_TYPE") == "stop" or message.startswith("Stopped "):
+            run["result"] = "stopped"
+        elif "Failed with result 'timeout'" in message:
+            run["result"] = "timeout"
+        elif run["result"] in ("stopped", "timeout"):
+            pass
+        elif e.get("JOB_RESULT") == "failed" or "Failed with result" in message or (run["exit"] not in (None, "0", 0)):
+            run["result"] = "failed"
+        elif run["result"] is None and (e.get("JOB_RESULT") == "done" or "Deactivated successfully" in message or message.startswith("Finished ")):
+            run["result"] = "success"
+        if not e.get("JOB_TYPE") and not e.get("JOB_RESULT") and not e.get("EXIT_CODE"):
+            run["lines"] += 1
+    ordered = sorted(runs.values(), key=lambda r: r["start"], reverse=True)[:limit]
+    for run in ordered:
+        run["start"], run["end"] = int(run["start"]), int(run["end"])
+        run["result"] = run["result"] or "running"
+    for run in ordered[1:]:  # only the newest run can still be going
+        if run["result"] == "running":
+            run["result"] = "unknown"
+    return ordered
+
+
+def cron_entries():
+    entries = []
+    for path in cron_files():
+        try:
+            entries += cron_lines(path.read_text(errors="replace"), path, None)
+        except OSError:
+            pass
+    for user in crontab_users():
+        entries += cron_lines(read_crontab(user), None, user)
+    return entries
+
+
+def task_output(identifier, invocation=None):
+    """A task's last runs and the output of one of them (the newest unless another is chosen)."""
+    if invocation is not None and not INVOCATION_RE.fullmatch(invocation):
+        raise RuntimeError("Invalid run.")
+    task = find_task(identifier)
+    entries, units = journal_entries(task)
+    if not units:
+        return {"unit": None, "runs": [], "run": None,
+                "text": "Cron keeps no output. Use Run now to run it once and see its output here, "
+                        "or have the command write to a log file."}
+    runs = run_history(entries)
+    chosen = invocation or (runs[0]["id"] if runs else None)
+    lines = [f"{datetime.datetime.fromtimestamp(at).astimezone().strftime('%Y-%m-%d %H:%M:%S')}  {e['MESSAGE']}"
+             for at, inv, e in entries if not chosen or inv == chosen]
+    text = "\n".join(lines[-300:])
+    return {"unit": units[0], "runs": runs, "run": chosen, "text": text or "No output recorded yet."}
+
+
+def set_task_paused(identifier, paused):
+    task = find_task(identifier)
+    if not task["can"]["pause"]:
+        raise RuntimeError("This task can't be enabled or disabled from here.")
+    verb = "disabled" if paused else "enabled"
+    if task["kind"] == "usertimer":
+        done = tool(["systemctl", *user_scope(task["user"]), "disable" if paused else "enable", "--now", task["unit"]])
+        if done.returncode:
+            raise RuntimeError(done.stderr.strip() or "systemd refused the change.")
+        data = task_state()
+        if paused:
+            data.setdefault("paused", {})[f"{task['user']}:{task['unit']}"] = {"at": int(time.time())}
+        else:
+            data.setdefault("paused", {}).pop(f"{task['user']}:{task['unit']}", None)
+        save_task_state(data)
+        log_change(f"{verb} {task['name']}", f"{task['unit']} of {task['user']}.")
+        return {"paused": paused}
+    if task["kind"] == "timer":
+        data = task_state()
+        if paused:
+            done = tool(["systemctl", "disable", "--now", task["unit"]])
+            data.setdefault("paused", {})[task["unit"]] = {"at": int(time.time())}
+        else:
+            done = tool(["systemctl", "enable", "--now", task["unit"]])
+            data.setdefault("paused", {}).pop(task["unit"], None)
+        if done.returncode:
+            raise RuntimeError(done.stderr.strip() or "systemd refused the change.")
+        save_task_state(data)
+        log_change(f"{verb} {task['name']}", f"{task['unit']}.")
+        return {"paused": paused}
+    user = identifier.split(":")[1]
+    rewrite_crontab(user, identifier, lambda raw: (PAUSED_MARK + raw.lstrip()) if paused
+                    else raw.strip()[len(PAUSED_MARK.strip()):].strip())
+    log_change(f"{verb} {task['name']}", f"Cron job in the crontab of {user}:\n{task['schedule']} {task['command']}")
+    return {"paused": paused}
+
+
+def rewrite_crontab(user, identifier, change):
+    """Change or (change returns None) remove one line of an account's crontab, through crontab
+    itself, which checks the result."""
+    text = read_crontab(user)
+    lines = text.splitlines()
+    job = next((j for j in cron_lines(text, None, user) if j["id"] == identifier), None)
+    if not job:
+        raise RuntimeError("That cron job changed since the list was loaded. Reload the list.")
+    replacement = change(lines[job["line"]])
+    first = job["line"]
+    if replacement is None and job["comment"] and first and lines[first - 1].strip().lstrip("# ").strip() == job["comment"]:
+        first -= 1  # the job's name comment goes with it
+    lines[first:job["line"] + 1] = [] if replacement is None else [replacement]
+    done = tool(["crontab", "-u", user, "-"], text="\n".join(lines) + "\n")
+    if done.returncode:
+        raise RuntimeError("crontab refused the change: " + (done.stderr.strip() or "unknown error"))
+
+
+def task_delete(identifier):
+    task = find_task(identifier)
+    if not task["can"]["delete"]:
+        raise RuntimeError("Only tasks created here and accounts' own cron jobs can be deleted.")
+    if task["kind"] == "cron":
+        rewrite_crontab(identifier.split(":")[1], identifier, lambda raw: None)
+        log_change(f"deleted {task['name']}", f"Removed from the crontab of {identifier.split(':')[1]}:\n{task['schedule']} {task['command']}")
+        return {"deleted": task["name"]}
+    name = task["unit"][len(TASK_PREFIX):-len(".timer")]
+    tool(["systemctl", "disable", "--now", task["unit"]])
+    for path in (TASK_UNITS / f"{TASK_PREFIX}{name}.timer", TASK_UNITS / f"{TASK_PREFIX}{name}.service",
+                 TASK_SCRIPTS / f"{name}.sh"):
+        path.unlink(missing_ok=True)
+    tool(["systemctl", "daemon-reload"])
+    data = task_state()
+    data.get("paused", {}).pop(task["unit"], None)
+    save_task_state(data)
+    log_change(f"deleted {task['name']}", f"Removed {task['unit']}, its service and script. It ran as {task['user']}:\n{task['command']}")
+    return {"deleted": task["name"]}
+
+
+def calendar_for(schedule):
+    """systemd's OnCalendar from the schedule picker."""
+    kind = schedule.get("kind")
+    at = schedule.get("time", "")
+    if kind in ("daily", "weekly", "monthly") and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", at):
+        raise RuntimeError("Choose a time, like 02:30.")
+    if kind == "minutes":
+        every = schedule.get("every")
+        if every not in (5, 10, 15, 20, 30):
+            raise RuntimeError("Choose every 5, 10, 15, 20 or 30 minutes.")
+        return f"*:0/{every}"
+    if kind == "hours":
+        every, minute = schedule.get("every"), schedule.get("minute", 0)
+        if every not in (1, 2, 3, 4, 6, 8, 12) or type(minute) is not int or not 0 <= minute <= 59:
+            raise RuntimeError("Choose every 1, 2, 3, 4, 6, 8 or 12 hours, at a minute from 0 to 59.")
+        return f"*-*-* 0/{every}:{minute:02d}:00"
+    if kind == "daily":
+        return f"*-*-* {at}:00"
+    if kind == "weekly":
+        days = schedule.get("days")
+        if not isinstance(days, list) or not days or any(d not in DAYS for d in days):
+            raise RuntimeError("Choose at least one day of the week.")
+        ordered = [d for d in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] if d in days]
+        return f"{','.join(ordered)} *-*-* {at}:00"
+    if kind == "monthly":
+        day = schedule.get("day")
+        if type(day) is not int or not 1 <= day <= 28:
+            raise RuntimeError("Choose a day of the month from 1 to 28.")
+        return f"*-*-{day:02d} {at}:00"
+    if kind == "custom":
+        expr = schedule.get("calendar")
+        if not isinstance(expr, str) or not 1 <= len(expr) <= 200 or "\n" in expr:
+            raise RuntimeError("Enter a systemd calendar expression, like Mon..Fri 08:00.")
+        return expr.strip()
+    raise RuntimeError("Choose how often it runs.")
+
+
+def calendar_preview(expr, count=3):
+    """Check a calendar expression with systemd and return its normalised form and next runs."""
+    done = tool(["systemd-analyze", "calendar", f"--iterations={count}", expr])
+    if done.returncode:
+        raise RuntimeError("systemd doesn't understand that schedule: "
+                           + (done.stderr.strip().splitlines() or ["invalid"])[-1])
+    normalised = re.search(r"Normalized form:\s*(.+)", done.stdout)
+    runs = re.findall(r"(?:Next elapse|Iter(?:\.|ation) #\d+):\s*(.+)", done.stdout)
+    return {"calendar": normalised[1].strip() if normalised else expr, "when": calendar_describe(normalised[1]) if normalised else expr,
+            "next": [r.strip() for r in runs if r.strip() != "never"][:count]}
+
+
+def task_preview(request):
+    if request.get("cron") is not None:
+        expr = request["cron"]
+        if not isinstance(expr, str) or "\n" in expr:
+            raise RuntimeError("Enter a cron schedule.")
+        try:
+            upcoming = cron_next(expr, datetime.datetime.now(), 3)
+        except ValueError as error:
+            raise RuntimeError(str(error)) from None
+        return {"calendar": expr, "when": cron_describe(expr), "next": [m.strftime("%a %Y-%m-%d %H:%M") for m in upcoming]}
+    return calendar_preview(calendar_for(request.get("schedule") or {}))
+
+
+def task_save(request):
+    """Create or change a task. New tasks are systemd timers; an account's cron job can be changed in place."""
+    identifier = request.get("id")
+    if identifier and identifier.startswith("timer:") and not identifier.startswith(f"timer:{TASK_PREFIX}"):
+        task = find_task(identifier)
+        if not task.get("scheduleOnly"):
+            raise RuntimeError("This task is changed on its plugin's page.")
+        return schedule_override(task, request)
+    command = request.get("command")
+    if not isinstance(command, str) or not command.strip() or len(command) > 8000 or "\0" in command:
+        raise RuntimeError("Enter the command to run (up to 8000 characters).")
+    if identifier and identifier.startswith("crontab:"):
+        task = find_task(identifier)
+        if not task["can"]["edit"]:
+            raise RuntimeError("This cron job can't be edited here.")
+        expr = request.get("cron")
+        if not isinstance(expr, str) or "\n" in command or "\n" in expr:
+            raise RuntimeError("A cron job is one line: a schedule and a command.")
+        if expr.strip().lower() != "@reboot":
+            try:
+                cron_parse(expr)
+            except ValueError as error:
+                raise RuntimeError(str(error)) from None
+        rewrite_crontab(identifier.split(":")[1], identifier,
+                        lambda raw: (PAUSED_MARK if not task["enabled"] else "") + f"{expr.strip()} {command.strip()}")
+        log_change(f"changed {task['name']}", f"Cron job in the crontab of {identifier.split(':')[1]}.\n"
+                   f"Before: {task['schedule']} {task['command']}\nAfter:  {expr.strip()} {command.strip()}")
+        return {"saved": task["name"]}
+    if not has_systemd():
+        raise RuntimeError("New tasks need systemd, which isn't running here.")
+    name = request.get("name")
+    if identifier:
+        task = find_task(identifier)
+        if not task["can"]["edit"] or not task.get("createdHere"):
+            raise RuntimeError("Only tasks created here can be edited.")
+        name = task["unit"][len(TASK_PREFIX):-len(".timer")]
+    elif not isinstance(name, str) or not TASK_NAME_RE.fullmatch(name):
+        raise RuntimeError("Name it with lowercase letters, numbers and dashes, like nightly-backup (up to 40).")
+    elif (TASK_UNITS / f"{TASK_PREFIX}{name}.timer").exists():
+        raise RuntimeError(f"A task called {name} already exists.")
+    description = request.get("description") or name
+    if not isinstance(description, str) or len(description) > 200 or re.search(r"[\x00-\x1f%]", description):
+        raise RuntimeError("The description is one line of up to 200 characters, without %.")
+    user = request.get("user") or "root"
+    if user not in task_accounts():
+        raise RuntimeError("Choose root or one of the accounts listed.")
+    calendar = calendar_preview(calendar_for(request.get("schedule") or {}))["calendar"]
+    limit, delay = request.get("timeLimit", 0), request.get("randomDelay", 0)
+    if limit not in TIME_LIMITS or delay not in RANDOM_DELAYS:
+        raise RuntimeError("Choose a time limit and random delay from the lists.")
+    workdir = request.get("workdir") or ""
+    if not isinstance(workdir, str) or (workdir and (not workdir.startswith("/") or re.search(r"[\x00-\x1f%\\]", workdir)
+                                                    or not Path(workdir).is_dir())):
+        raise RuntimeError("The working folder must be an existing folder, written in full (starting with /).")
+    env = request.get("env") or []
+    if not isinstance(env, list) or len(env) > 50:
+        raise RuntimeError("Up to 50 environment variables.")
+    env_lines = []
+    for item in env:
+        m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]{0,63})=([^\x00-\x1f]{0,1000})", item if isinstance(item, str) else "")
+        if not m:
+            raise RuntimeError(f"Write each environment variable as NAME=value on its own line: {str(item)[:60]}")
+        value = f"{m[1]}={m[2]}".replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+        env_lines.append(f'Environment="{value}"\n')
+    old = None
+    if identifier:
+        old = {k: task.get(k) for k in ("user", "command", "schedule", "options")}
+    catch_up = request.get("catchUp") is True
+    enabled = request.get("enabled", True) is not False
+    TASK_SCRIPTS.mkdir(parents=True, exist_ok=True, mode=0o755)
+    script = TASK_SCRIPTS / f"{name}.sh"
+    script.write_text(f"#!/bin/sh\n{TASK_MARK} Task {name}.\n{command.rstrip()}\n")
+    script.chmod(0o755)
+    (TASK_UNITS / f"{TASK_PREFIX}{name}.service").write_text(
+        f"{TASK_MARK}\n[Unit]\nDescription={description}\n\n[Service]\nType=oneshot\nUser={user}\n"
+        f"WorkingDirectory={workdir or '~'}\n{''.join(env_lines)}"
+        + (f"RuntimeMaxSec={limit}min\n" if limit else "") + f"ExecStart=/bin/sh {script}\n")
+    (TASK_UNITS / f"{TASK_PREFIX}{name}.timer").write_text(
+        f"{TASK_MARK}\n[Unit]\nDescription={description}\n\n[Timer]\nOnCalendar={calendar}\n"
+        f"Persistent={'true' if catch_up else 'false'}\n" + (f"RandomizedDelaySec={delay}min\n" if delay else "")
+        + "\n[Install]\nWantedBy=timers.target\n")
+    tool(["systemctl", "daemon-reload"])
+    unit = f"{TASK_PREFIX}{name}.timer"
+    done = tool(["systemctl", "enable" if enabled else "disable", "--now", unit])
+    if enabled and done.returncode:
+        raise RuntimeError(done.stderr.strip() or "systemd refused to start the timer.")
+    if enabled:
+        tool(["systemctl", "restart", unit])  # pick up a changed schedule
+    data = task_state()
+    if enabled:
+        data.get("paused", {}).pop(unit, None)
+    else:
+        data.setdefault("paused", {})[unit] = {"at": int(time.time())}
+    save_task_state(data)
+    summary = (f"Runs as {user}, {calendar_describe(calendar) or calendar}"
+               + (f", stops after {limit} minutes" if limit else "") + (f", up to {delay} minutes' random delay" if delay else "")
+               + (f", in {workdir}" if workdir else "") + (", catches up missed runs" if catch_up else "")
+               + ("" if enabled else ", switched off") + ".\n" + "".join(f"{e}\n" for e in env) + f"Command:\n{command.rstrip()}")
+    if old:
+        summary += f"\n\nBefore: runs as {old['user']}, schedule {old['schedule']}.\nCommand:\n{old['command']}"
+    log_change(f"{'changed' if identifier else 'created'} {description}", summary)
+    return {"saved": name}
+
+
+# --- failure alerts ---
+
+def alert_settings():
+    try:
+        data = json.loads(TASK_ALERTS.read_text())
+    except (OSError, ValueError):
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    return {"enabled": data.get("enabled") is True, "url": data.get("url") or "", "token": data.get("token") or "",
+            "since": data.get("since") or 0}
+
+
+def post_alert(url, token, title, message):
+    if urllib.parse.urlparse(url).scheme != "https":
+        raise RuntimeError("The alert address must start with https://")
+    headers = {"User-Agent": "cockpit-scheduled-tasks", "Title": title, "Tags": "warning", "Content-Type": "text/plain; charset=utf-8"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, data=message.encode(), headers=headers, method="POST")
+    try:
+        with urllib.request.build_opener(HTTPSRedirect).open(request, timeout=20) as response:
+            response.read(4096)
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(f"The alert service answered {error.code} {error.reason}.") from None
+    except (urllib.error.URLError, OSError) as error:
+        raise RuntimeError(f"Couldn't reach the alert service: {getattr(error, 'reason', error)}") from None
+
+
+WATCH_SERVICE = f"""{TASK_MARK}
+[Unit]
+Description=Cockpit Scheduled Tasks: alert about failed scheduled tasks
+
+[Service]
+Type=oneshot
+ExecStart={RUNNER} task-watch
+"""
+WATCH_TIMER = f"""{TASK_MARK}
+[Unit]
+Description=Cockpit Scheduled Tasks: check scheduled tasks for failures
+
+[Timer]
+OnCalendar=*:0/10
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def save_alerts(request):
+    current = alert_settings()
+    enabled = request.get("enabled") is True
+    url = (request.get("url") or "").strip()
+    token = request.get("token")
+    token = current["token"] if token is None else token.strip()
+    if enabled and (urllib.parse.urlparse(url).scheme != "https" or not urllib.parse.urlparse(url).netloc or len(url) > 500):
+        raise RuntimeError("Enter the address to send alerts to, starting with https:// (for example an ntfy topic).")
+    if len(token) > 500 or re.search(r"\s", token):
+        raise RuntimeError("The access token is one word of up to 500 characters.")
+    since = current["since"] if current["enabled"] else int(time.time())
+    TASK_ALERTS.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    TASK_ALERTS.write_text(json.dumps({"enabled": enabled, "url": url, "token": token, "since": since}))
+    TASK_ALERTS.chmod(0o600)
+    if has_systemd():
+        if enabled:
+            (TASK_UNITS / f"{WATCH_UNIT}.service").write_text(WATCH_SERVICE)
+            (TASK_UNITS / f"{WATCH_UNIT}.timer").write_text(WATCH_TIMER)
+            tool(["systemctl", "daemon-reload"])
+            tool(["systemctl", "enable", "--now", f"{WATCH_UNIT}.timer"])
+        else:
+            tool(["systemctl", "disable", "--now", f"{WATCH_UNIT}.timer"])
+            for suffix in (".timer", ".service"):
+                (TASK_UNITS / f"{WATCH_UNIT}{suffix}").unlink(missing_ok=True)
+            tool(["systemctl", "daemon-reload"])
+    log_change("alerts " + ("turned on" if enabled else "turned off"), f"Alerts go to {url or '(none)'}." if enabled else "No alerts are sent.")
+    return {"enabled": enabled, "url": url, "hasToken": bool(token)}
+
+
+def test_alert():
+    settings = alert_settings()
+    if not settings["url"]:
+        raise RuntimeError("Save an alert address first.")
+    post_alert(settings["url"], settings["token"], f"Test from {osinfo()['host']}",
+               "Cockpit Scheduled Tasks will send a message like this when a scheduled task fails.")
+    return {"sent": True}
+
+
+def task_watch():
+    """Run by the watch timer: send one alert for each task run that failed since the last check."""
+    settings = alert_settings()
+    if not settings["enabled"] or not settings["url"]:
+        return {"sent": 0}
+    data = task_state()
+    alerted = data.setdefault("alerted", {})
+    host = osinfo()["host"]
+    sent = 0
+    for task in list_tasks()["tasks"]:
+        last = task.get("last") or 0
+        if task.get("result") != "failed" or last <= max(settings["since"], alerted.get(task["id"], 0)):
+            continue
+        when = datetime.datetime.fromtimestamp(last).astimezone().strftime("%a %d %b %H:%M %Z")
+        post_alert(settings["url"], settings["token"], f"Task failed on {host}",
+                   f"{task['name']} failed (run at {when}). See Scheduled Tasks in Cockpit on {host}.")
+        alerted[task["id"]] = last
+        sent += 1
+    save_task_state(data)
+    return {"sent": sent}
+
+
+# --- webhooks: an outside call that starts a command or a scheduled task ---
+
+HOOKS_FILE = ETC / "webhooks.json"
+HOOK_SCRIPTS = ETC / "webhooks"
+HOOK_PREFIX = "cockpit-hook-"
+LISTENER_UNIT = "cockpit-scheduled-tasks-webhooks"
+HOOK_CALLS = STATE / "webhook-calls.json"
+COCKPIT_CERTS = Path("/etc/cockpit/ws-certs.d")
+HOOK_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{32,64}")
+IFACE_RE = re.compile(r"[A-Za-z0-9_.:@-]{1,15}")
+LISTENER_SERVICE = f"""{TASK_MARK}
+[Unit]
+Description=Cockpit Scheduled Tasks: webhook listener
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart={RUNNER} webhook-serve
+Restart=on-failure
+RestartSec=5
+ProtectSystem=strict
+ReadWritePaths={STATE}
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def ipv6_available():
+    try:
+        socket.socket(socket.AF_INET6, socket.SOCK_STREAM).close()
+        return True
+    except OSError:
+        return False
+
+
+def any_address():
+    """Every address: IPv6 and IPv4 together where IPv6 is on, else IPv4 only."""
+    return "::" if ipv6_available() else "0.0.0.0"
+
+
+def hooks_data():
+    try:
+        data = json.loads(HOOKS_FILE.read_text())
+    except (OSError, ValueError):
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    listener = data.get("listener") if isinstance(data.get("listener"), dict) else {}
+    listener = {"enabled": listener.get("enabled") is True, "port": listener.get("port") or 9091,
+                "tls": listener.get("tls", True) is not False, "binds": listener.get("binds") or ["all"]}
+    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    return {"listener": listener, "hooks": hooks}
+
+
+def save_hooks_data(data):
+    HOOKS_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    temp = HOOKS_FILE.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, indent=1))
+    temp.chmod(0o600)
+    temp.replace(HOOKS_FILE)
+
+
+def network_choices():
+    """Network interfaces and their addresses, for choosing where the listener accepts calls."""
+    done = tool(["ip", "-j", "addr", "show"], timeout=10)
+    try:
+        links = json.loads(done.stdout or "[]")
+    except ValueError:
+        links = []
+    choices = []
+    for link in links:
+        name = link.get("ifname") or ""
+        if not IFACE_RE.fullmatch(name):
+            continue
+        addresses = [a["local"] for a in link.get("addr_info", []) if a.get("local") and a.get("scope") != "link"]
+        choices.append({"interface": name, "addresses": addresses, "up": "UP" in (link.get("flags") or [])})
+    return choices
+
+
+def valid_binds(binds):
+    if not isinstance(binds, list) or not binds or len(binds) > 20:
+        raise RuntimeError("Choose where to accept webhook calls: all addresses, or at least one interface or address.")
+    if "all" in binds:
+        return ["all"]
+    known = network_choices()
+    names = {c["interface"] for c in known}
+    addresses = {a for c in known for a in c["addresses"]}
+    clean = []
+    for bind in binds:
+        kind, _, value = str(bind).partition(":")
+        if kind == "iface" and value in names:
+            clean.append(f"iface:{value}")
+        elif kind == "addr" and value in addresses:
+            clean.append(f"addr:{value}")
+        else:
+            raise RuntimeError(f"{value or bind} isn't an interface or address on this server.")
+    return sorted(set(clean))
+
+
+def bind_addresses(binds):
+    """The addresses a set of choices stands for now (an interface's addresses can change)."""
+    if "all" in binds:
+        return None
+    known = {c["interface"]: c["addresses"] for c in network_choices()}
+    found = []
+    for bind in binds:
+        kind, _, value = bind.partition(":")
+        found += known.get(value, []) if kind == "iface" else [value]
+    return found
+
+
+def hook_calls():
+    try:
+        data = json.loads(HOOK_CALLS.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def hook_urls(listener, token):
+    scheme = "https" if listener["tls"] else "http"
+    addresses = bind_addresses(listener["binds"])
+    if addresses is None:
+        host = osinfo()["host"]
+        addresses = [host] + [a for c in network_choices() if c["interface"] != "lo" for a in c["addresses"]]
+    urls = []
+    for address in addresses:
+        shown = f"[{address}]" if ":" in address else address
+        urls.append(f"{scheme}://{shown}:{listener['port']}/hook/{token}")
+    return urls
+
+
+def listener_state():
+    data = hooks_data()["listener"]
+    active = systemctl("is-active", f"{LISTENER_UNIT}.service") if has_systemd() else "unknown"
+    problem = ""
+    if data["enabled"] and active != "active":
+        problem = tool(["journalctl", "-u", f"{LISTENER_UNIT}.service", "-n", "5", "--no-pager", "-o", "cat"], timeout=20).stdout.strip()
+    certificate = cockpit_certificate()
+    return {**data, "active": active, "problem": problem[-800:], "certificate": bool(certificate),
+            "interfaces": network_choices(), "firewall": firewall_note(data["port"])}
+
+
+def firewall_note(port):
+    if shutil.which("ufw"):
+        status = tool(["ufw", "status"], timeout=10).stdout
+        if status.startswith("Status: active") and not re.search(rf"^{port}(/tcp)?\s+ALLOW", status, re.M):
+            return f"The firewall is on and doesn't allow port {port}. Add an inbound rule for TCP port {port} on Network's Firewall page."
+    return ""
+
+
+def cockpit_certificate():
+    """Cockpit's own certificate (the last one in ws-certs.d, as Cockpit picks), to serve HTTPS with."""
+    try:
+        certs = sorted(p for p in COCKPIT_CERTS.iterdir() if p.suffix in (".cert", ".crt") and p.is_file())
+    except OSError:
+        return None
+    if not certs:
+        return None
+    cert = certs[-1]
+    key = cert.with_suffix(".key")
+    return (str(cert), str(key) if key.exists() else None)
+
+
+def list_hooks():
+    data = hooks_data()
+    calls = hook_calls()
+    units = [f"{HOOK_PREFIX}{name}.service" for name in data["hooks"]]
+    props = unit_properties(units, ["Id", "Result", "ActiveState", "ExecMainStartTimestamp", "LoadState"]) if has_systemd() else {}
+    hooks = []
+    for name, hook in sorted(data["hooks"].items()):
+        unit = props.get(f"{HOOK_PREFIX}{name}.service", {})
+        last = unix_time(unit.get("ExecMainStartTimestamp"))
+        result = ("running" if unit.get("ActiveState") == "activating" else None if not last
+                  else "success" if unit.get("Result") == "success" else "failed")
+        if not last and has_systemd():  # systemd forgets a finished one-off service; its journal doesn't
+            runs = run_history(journal_entries({"kind": "timer", "unit": f"{HOOK_PREFIX}{name}.timer", "id": name})[0], 1)
+            if runs:
+                last, result = runs[0]["start"], runs[0]["result"]
+        script = ""
+        if hook.get("kind") == "command":
+            try:
+                script = (HOOK_SCRIPTS / f"{name}.sh").read_text().split("\n", 2)[2].rstrip("\n")
+            except (OSError, IndexError):
+                pass
+        hooks.append({"id": name, "name": hook.get("description") or name, "description": hook.get("description") or "",
+                      "kind": hook.get("kind"), "command": script, "task": hook.get("task"), "taskName": hook.get("taskName"),
+                      "user": hook.get("user") or "root", "allowGet": hook.get("allowGet") is True,
+                      "enabled": hook.get("enabled", True) is not False, "timeLimit": hook.get("timeLimit") or 0,
+                      "urls": hook_urls(data["listener"], hook.get("token", "")), "last": last, "result": result,
+                      "lastCall": calls.get(name)})
+    tasks = [{"id": t["id"], "name": t["name"]} for t in list_tasks()["tasks"]
+             if t["kind"] in ("timer", "usertimer") and t["can"]["run"]] if has_systemd() else []
+    return {"hooks": hooks, "listener": listener_state(), "accounts": task_accounts(), "tasks": tasks,
+            "systemd": has_systemd(), "timezone": server_timezone()}
+
+
+def hook_unit_text(name, hook, command_script):
+    if hook["kind"] == "task":
+        task = hook["task"]
+        if task.startswith("usertimer:"):
+            _, user, unit = task.split(":", 2)
+            start = f"/usr/bin/systemctl --user -M {user}@ start {unit[:-6]}.service"
+        else:
+            start = f"/usr/bin/systemctl start {task.split(':', 1)[1][:-6]}.service"
+        return (f"{TASK_MARK}\n[Unit]\nDescription={hook['description']} (webhook)\n\n[Service]\nType=oneshot\n"
+                + (f"RuntimeMaxSec={hook['timeLimit']}min\n" if hook.get("timeLimit") else "") + f"ExecStart={start}\n")
+    return (f"{TASK_MARK}\n[Unit]\nDescription={hook['description']} (webhook)\n\n[Service]\nType=oneshot\nUser={hook['user']}\n"
+            f"WorkingDirectory=~\n" + (f"RuntimeMaxSec={hook['timeLimit']}min\n" if hook.get("timeLimit") else "")
+            + f"ExecStart=/bin/sh {command_script}\n")
+
+
+def hook_save(request):
+    data = hooks_data()
+    identifier = request.get("id")
+    if identifier:
+        if identifier not in data["hooks"]:
+            raise RuntimeError("That webhook no longer exists. Reload the list.")
+        name, old = identifier, data["hooks"][identifier]
+    else:
+        name, old = request.get("name"), None
+        if not isinstance(name, str) or not TASK_NAME_RE.fullmatch(name):
+            raise RuntimeError("Name it with lowercase letters, numbers and dashes, like deploy-site (up to 40).")
+        if name in data["hooks"]:
+            raise RuntimeError(f"A webhook called {name} already exists.")
+    description = request.get("description") or name
+    if not isinstance(description, str) or len(description) > 200 or re.search(r"[\x00-\x1f%]", description):
+        raise RuntimeError("The description is one line of up to 200 characters, without %.")
+    kind = request.get("kind")
+    limit = request.get("timeLimit", 0)
+    if limit not in TIME_LIMITS:
+        raise RuntimeError("Choose a time limit from the list.")
+    hook = {"description": description, "kind": kind, "allowGet": request.get("allowGet") is True,
+            "enabled": request.get("enabled", True) is not False, "timeLimit": limit,
+            "token": (old or {}).get("token") if old and not request.get("newSecret") else secrets.token_urlsafe(32),
+            "created": (old or {}).get("created") or int(time.time())}
+    command = request.get("command")
+    if kind == "command":
+        if not isinstance(command, str) or not command.strip() or len(command) > 8000 or "\0" in command:
+            raise RuntimeError("Enter the command to run (up to 8000 characters).")
+        user = request.get("user") or "root"
+        if user not in task_accounts():
+            raise RuntimeError("Choose root or one of the accounts listed.")
+        hook["user"] = user
+    elif kind == "task":
+        task = find_task(request.get("task") or "")
+        if task["kind"] not in ("timer", "usertimer") or not task["can"]["run"]:
+            raise RuntimeError("Choose a scheduled task that is a systemd timer.")
+        hook.update(task=task["id"], taskName=task["name"], user="root" if task["kind"] == "timer" else task["user"])
+    else:
+        raise RuntimeError("Choose what the webhook does.")
+    HOOK_SCRIPTS.mkdir(parents=True, exist_ok=True, mode=0o755)
+    script = HOOK_SCRIPTS / f"{name}.sh"
+    if kind == "command":
+        script.write_text(f"#!/bin/sh\n{TASK_MARK} Webhook {name}.\n{command.rstrip()}\n")
+        script.chmod(0o755)
+    else:
+        script.unlink(missing_ok=True)
+    (TASK_UNITS / f"{HOOK_PREFIX}{name}.service").write_text(hook_unit_text(name, hook, script))
+    tool(["systemctl", "daemon-reload"])
+    data["hooks"][name] = hook
+    save_hooks_data(data)
+    what = f"Runs as {hook['user']}:\n{command.rstrip()}" if kind == "command" else f"Starts the scheduled task {hook['taskName']}."
+    log_change(f"{'changed' if old else 'created'} {description}", area="Webhooks", details=
+               what + ("\nA new secret link was made; the old one stopped working." if old and request.get("newSecret") else ""))
+    return {"saved": name}
+
+
+def hook_delete(name):
+    data = hooks_data()
+    hook = data["hooks"].pop(name, None)
+    if not hook:
+        raise RuntimeError("That webhook no longer exists. Reload the list.")
+    tool(["systemctl", "stop", f"{HOOK_PREFIX}{name}.service"])
+    (TASK_UNITS / f"{HOOK_PREFIX}{name}.service").unlink(missing_ok=True)
+    (HOOK_SCRIPTS / f"{name}.sh").unlink(missing_ok=True)
+    tool(["systemctl", "daemon-reload"])
+    save_hooks_data(data)
+    log_change(f"deleted {hook.get('description') or name}", "Its secret link no longer works.", "Webhooks")
+    return {"deleted": name}
+
+
+def hook_set_enabled(name, enabled):
+    data = hooks_data()
+    if name not in data["hooks"]:
+        raise RuntimeError("That webhook no longer exists. Reload the list.")
+    data["hooks"][name]["enabled"] = enabled
+    save_hooks_data(data)
+    log_change(f"{'enabled' if enabled else 'disabled'} {data['hooks'][name].get('description') or name}", area="Webhooks", details=
+               "Calls are accepted again." if enabled else "Calls are refused until it is enabled.")
+    return {"enabled": enabled}
+
+
+def hook_run(name):
+    if name not in hooks_data()["hooks"]:
+        raise RuntimeError("That webhook no longer exists. Reload the list.")
+    done = tool(["systemctl", "start", "--no-block", f"{HOOK_PREFIX}{name}.service"])
+    if done.returncode:
+        raise RuntimeError(done.stderr.strip() or "systemd refused to start it.")
+    log_change(f"ran {name} by hand", f"Started {HOOK_PREFIX}{name}.service from Cockpit.", "Webhooks")
+    return {"started": name}
+
+
+def hook_stop(name):
+    done = tool(["systemctl", "stop", f"{HOOK_PREFIX}{name}.service"], timeout=120)
+    if done.returncode:
+        raise RuntimeError(done.stderr.strip() or "systemd couldn't stop it.")
+    log_change(f"stopped {name}", f"Stopped {HOOK_PREFIX}{name}.service.", "Webhooks")
+    return {"stopped": name}
+
+
+def hook_output(name, invocation=None):
+    if invocation is not None and not INVOCATION_RE.fullmatch(invocation):
+        raise RuntimeError("Invalid run.")
+    if name not in hooks_data()["hooks"]:
+        raise RuntimeError("That webhook no longer exists. Reload the list.")
+    task = {"kind": "timer", "unit": f"{HOOK_PREFIX}{name}.timer", "id": name}
+    entries, units = journal_entries(task)
+    runs = run_history(entries)
+    chosen = invocation or (runs[0]["id"] if runs else None)
+    lines = [f"{datetime.datetime.fromtimestamp(at).astimezone().strftime('%Y-%m-%d %H:%M:%S')}  {e['MESSAGE']}"
+             for at, inv, e in entries if not chosen or inv == chosen]
+    calls = hook_calls().get(f"{name}:log", [])
+    return {"unit": units[0], "runs": runs, "run": chosen, "text": "\n".join(lines[-300:]) or "No output recorded yet.",
+            "calls": calls[-20:][::-1]}
+
+
+def listener_save(request):
+    data = hooks_data()
+    port = request.get("port")
+    if not isinstance(port, int) or not 1024 <= port <= 65535 or port == 9090:
+        raise RuntimeError("Choose a port from 1024 to 65535 (not 9090, which Cockpit uses).")
+    tls = request.get("tls", True) is not False
+    if tls and not cockpit_certificate():
+        raise RuntimeError("Cockpit's certificate wasn't found in /etc/cockpit/ws-certs.d, so HTTPS can't be used.")
+    binds = valid_binds(request.get("binds"))
+    enabled = request.get("enabled") is True
+    if enabled and systemctl("is-active", f"{LISTENER_UNIT}.service") != "active":
+        with socket.socket(socket.AF_INET6 if ipv6_available() else socket.AF_INET) as probe:
+            if probe.family == socket.AF_INET6:
+                probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            try:
+                probe.bind((any_address(), port))
+            except OSError:
+                raise RuntimeError(f"Port {port} is already in use by another program.") from None
+    data["listener"] = {"enabled": enabled, "port": port, "tls": tls, "binds": binds}
+    save_hooks_data(data)
+    unit = TASK_UNITS / f"{LISTENER_UNIT}.service"
+    if enabled:
+        unit.write_text(LISTENER_SERVICE)
+        tool(["systemctl", "daemon-reload"])
+        tool(["systemctl", "enable", f"{LISTENER_UNIT}.service"])
+        done = tool(["systemctl", "restart", f"{LISTENER_UNIT}.service"])
+        if done.returncode:
+            raise RuntimeError(done.stderr.strip() or "The listener didn't start.")
+    else:
+        tool(["systemctl", "disable", "--now", f"{LISTENER_UNIT}.service"])
+        unit.unlink(missing_ok=True)
+        tool(["systemctl", "daemon-reload"])
+    where = "all addresses" if binds == ["all"] else ", ".join(b.split(":", 1)[1] for b in binds)
+    log_change(f"listener {'turned on' if enabled else 'turned off'}", area="Webhooks", details=
+               f"{'HTTPS' if tls else 'HTTP'} on port {port}, accepting calls on {where}." if enabled else "No webhook calls are accepted.")
+    time.sleep(1)
+    return listener_state()
+
+
+def record_call(name, address, code):
+    """Keep the last call of each webhook, and a short log of recent calls, for the page."""
+    with open(STATE / "webhook-calls.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        calls = hook_calls()
+        entry = {"at": int(time.time()), "from": address, "code": code}
+        if code in (202, 409):
+            calls[name] = entry
+        calls.setdefault(f"{name}:log", []).append(entry)
+        calls[f"{name}:log"] = calls[f"{name}:log"][-50:]
+        write_json(HOOK_CALLS, calls)
+
+
+def webhook_serve():
+    """The listener (run by its systemd service). It only checks the secret and starts the webhook's
+    service; the work itself runs as that service, with its own account and journal."""
+    import hmac
+    import http.server
+    import ssl
+    import threading
+
+    settings = hooks_data()["listener"]
+    started_at = {}
+    guard = threading.Lock()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        server_version = "cockpit-scheduled-tasks-webhook"
+        sys_version = ""
+        timeout = 15
+
+        def reply(self, code, status):
+            body = json.dumps({"status": status}).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def handle_call(self, method):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 1024 * 1024:
+                return self.reply(413, "too large")
+            if length:
+                self.rfile.read(length)  # accepted and ignored: the webhook doesn't read the body
+            match = re.fullmatch(r"/hook/([A-Za-z0-9_-]{32,64})/?", self.path.split("?", 1)[0])
+            hooks = hooks_data()["hooks"]
+            found = None
+            if match:
+                for name, hook in hooks.items():
+                    if hmac.compare_digest(str(hook.get("token", "")), match[1]):
+                        found = name
+            if not found:
+                time.sleep(1)  # slows guessing
+                return self.reply(404, "not found")
+            hook = hooks[found]
+            if hook.get("enabled", True) is False:
+                record_call(found, self.client_address[0], 403)
+                return self.reply(403, "disabled")
+            if method == "GET" and hook.get("allowGet") is not True:
+                record_call(found, self.client_address[0], 405)
+                return self.reply(405, "use POST")
+            unit = f"{HOOK_PREFIX}{found}.service"
+            with guard:
+                if time.time() - started_at.get(found, 0) < 2:
+                    record_call(found, self.client_address[0], 429)
+                    return self.reply(429, "too many calls; wait a moment")
+                if systemctl("is-active", unit) in ("activating", "active", "reloading"):
+                    record_call(found, self.client_address[0], 409)
+                    return self.reply(409, "already running")
+                started_at[found] = time.time()
+            done = subprocess.run(["systemctl", "start", "--no-block", unit], capture_output=True, text=True, timeout=30)
+            if done.returncode:
+                record_call(found, self.client_address[0], 500)
+                return self.reply(500, "couldn't start")
+            record_call(found, self.client_address[0], 202)
+            print(f"{found}: started by a call from {self.client_address[0]}", flush=True)
+            return self.reply(202, "started")
+
+        def do_POST(self):
+            self.handle_call("POST")
+
+        def do_GET(self):
+            self.handle_call("GET")
+
+        def log_message(self, fmt, *args):
+            pass
+
+    class Server(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+
+        def __init__(self, address, device=None):
+            self.device = device
+            self.address_family = socket.AF_INET6 if ":" in address[0] else socket.AF_INET
+            super().__init__(address, Handler, bind_and_activate=False)
+            if address[0] == "::":
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if device:
+                self.socket.setsockopt(socket.SOL_SOCKET, 25, device.encode())  # SO_BINDTODEVICE
+            self.server_bind()
+            self.server_activate()
+
+    servers = []
+    if settings["binds"] == ["all"]:
+        servers.append(Server((any_address(), settings["port"])))
+    else:
+        for bind in settings["binds"]:
+            kind, _, value = bind.partition(":")
+            servers.append(Server((any_address(), settings["port"]), device=value) if kind == "iface"
+                           else Server((value, settings["port"])))
+    if settings["tls"]:
+        cert, key = cockpit_certificate() or (None, None)
+        if not cert:
+            raise RuntimeError("Cockpit's certificate wasn't found, so HTTPS can't be served.")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(cert, key)
+        for server in servers:
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+    where = "all addresses" if settings["binds"] == ["all"] else ", ".join(settings["binds"])
+    print(f"Listening for webhook calls ({'HTTPS' if settings['tls'] else 'HTTP'}) on port {settings['port']}, {where}.", flush=True)
+    threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in servers]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+
+# ---------- Logs: this plugin's changes, and the runs and calls of its tasks or webhooks ----------
+OLD_LOGS = Path("/var/log/cockpit-settings")  # changes made in Settings before Scheduled Tasks became its own plugin
+LOG_HOURS = (1, 6, 24, 168, 720)
+
+
+def journal_json(args, limit):
+    done = tool(["journalctl", "--no-pager", "-o", "json", "-n", str(limit),
+                 "--output-fields=MESSAGE,PRIORITY,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,_COMM,UNIT,JOB_RESULT,_TRANSPORT,SYSLOG_FACILITY",
+                 *args], timeout=60)
+    for line in done.stdout.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        message = e.get("MESSAGE") or ""
+        if isinstance(message, list):
+            message = bytes(b for b in message if isinstance(b, int)).decode("utf-8", "replace")
+        e["MESSAGE"] = message
+        e["at"] = int(int(e.get("__REALTIME_TIMESTAMP", 0)) / 1e6)
+        yield e
+
+
+def read_log(ident):
+    if not RUN_ID.fullmatch(ident):
+        raise RuntimeError("Invalid log ID.")
+    for folder in (LOGS, OLD_LOGS):
+        p = folder / (ident + ".log")
+        if p.is_file() and not p.is_symlink():
+            with p.open("rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 128 * 1024))
+                return {"text": f.read().decode("utf-8", "replace")}
+    raise RuntimeError("Log is unavailable.")
+
+
+def activity(kind, hours):
+    """One timeline for the Logs page: changes made here (and in Settings before the move), runs from the journal,
+    and for webhooks, the calls the listener answered."""
+    if kind not in ("tasks", "webhooks") or hours not in LOG_HOURS:
+        raise RuntimeError("Invalid log filter.")
+    since = int(time.time()) - hours * 3600
+    area = "Webhooks:" if kind == "webhooks" else "Scheduled tasks:"
+    entries = []
+    for p in sorted([*LOGS.glob("*.json"), *OLD_LOGS.glob("*.json")], key=lambda p: p.name, reverse=True)[:1500]:
+        if p.is_symlink() or not RUN_ID.fullmatch(p.stem):
+            continue
+        try:
+            record = json.loads(p.read_text())
+            at = int(datetime.datetime.fromisoformat(record["started"]).timestamp())
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if at < since:
+            break
+        action = str(record.get("action", ""))
+        if not action.startswith(area):
+            continue
+        failed = record.get("status") in ("failed", "interrupted")
+        entries.append({"at": at, "type": "change", "level": "error" if failed else "info", "title": action[len(area):].strip()[:200],
+                        "message": " · ".join(filter(None, [f"by {record['user']}" if record.get("user") else "", record.get("error", "")]))[:300],
+                        "ref": record.get("id")})
+    if has_systemd():
+        if kind == "webhooks":
+            units = ["cockpit-hook-*"]
+        else:
+            units = sorted({task_service(t)[0] for t in list_tasks()["tasks"] if t["kind"] == "timer"} - {None})[:80] or ["cockpit-task-*"]
+        for e in journal_json([f"--since=@{since}", *[a for u in units for a in ("-u", u)]], 1500):
+            unit, message = e.get("UNIT") or e.get("_SYSTEMD_UNIT") or "", e["MESSAGE"]
+            failed = e.get("JOB_RESULT") == "failed" or "Failed with result" in message
+            if not unit or not (failed or (e.get("JOB_RESULT") == "done" and message.startswith("Finished"))):
+                continue
+            name = re.sub(r"^cockpit-(task|hook)-|\.service$", "", unit)
+            entries.append({"at": e["at"], "type": "run", "level": "error" if failed else "info",
+                            "title": f"{name} {'failed' if failed else 'finished'}", "message": message[:300], "unit": unit})
+    if kind == "webhooks":
+        for name, calls in hook_calls().items():
+            if name.endswith(":log"):
+                for call in calls:
+                    if call.get("at", 0) >= since:
+                        ok = call.get("code") in (202, 409)
+                        entries.append({"at": call["at"], "type": "call", "level": "info" if ok else "warning",
+                                        "title": f"{name[:-4]} called", "message": f"From {call.get('from')}, answered {call.get('code')}"})
+    entries.sort(key=lambda e: e["at"], reverse=True)
+    return {"entries": entries[:1000], "truncated": len(entries) > 1000, "timezone": server_timezone(), "hours": hours}
+
+
+def about():
+    return {"version": VERSION, "runner": RUNNER, "scripts": str(TASK_SCRIPTS), "hookScripts": str(HOOK_SCRIPTS),
+            "settings": str(ETC), "logs": str(LOGS), "timezone": server_timezone(), "systemd": has_systemd()}
+
+
+# ---------- moving over from Settings ----------
+def migrate():
+    """Move scheduled tasks, webhooks and failure alerts over from Settings, where they were before Scheduled Tasks
+    became its own plugin. Tasks keep running throughout: they are plain systemd timers and cron jobs; only the
+    folders their scripts live in, and the names of the alerts check and webhook listener, change. Safe to repeat."""
+    done = []
+    marker = STATE / "migrated-from-settings"
+    if marker.exists():
+        return {"done": done}
+    ensure()
+    ETC.mkdir(parents=True, exist_ok=True, mode=0o755)
+    # Scripts and settings files.
+    for old, new in ((OLD_ETC / "tasks", TASK_SCRIPTS), (OLD_ETC / "webhooks", HOOK_SCRIPTS)):
+        if old.is_dir() and not old.is_symlink():
+            new.mkdir(parents=True, exist_ok=True, mode=0o755)
+            for f in old.iterdir():
+                if f.is_file() and not f.is_symlink() and not (new / f.name).exists():
+                    text = f.read_text(errors="replace").replace(OLD_MARK, TASK_MARK)
+                    (new / f.name).write_text(text)
+                    os.chmod(new / f.name, f.stat().st_mode & 0o7777)
+                    f.unlink()
+            try:
+                old.rmdir()
+            except OSError:
+                pass
+            done.append(f"moved {old} to {new}")
+    for old, new in ((OLD_ETC / "webhooks.json", HOOKS_FILE), (OLD_ETC / "task-alerts.json", TASK_ALERTS),
+                     (OLD_STATE / "tasks.json", TASK_STATE), (OLD_STATE / "webhook-calls.json", HOOK_CALLS)):
+        if old.is_file() and not old.is_symlink() and not new.exists():
+            shutil.copy2(old, new)
+            os.chmod(new, 0o600)
+            old.unlink()
+            done.append(f"moved {old.name}")
+    # Task and webhook units: point them at the new folders. Their names (cockpit-task-*, cockpit-hook-*) stay.
+    changed_units = 0
+    if TASK_UNITS.is_dir():
+        for unit in list(TASK_UNITS.glob(f"{TASK_PREFIX}*")) + list(TASK_UNITS.glob(f"{HOOK_PREFIX}*")):
+            if unit.is_file() and not unit.is_symlink():
+                text = unit.read_text(errors="replace")
+                new_text = (text.replace(OLD_MARK, TASK_MARK).replace(str(OLD_ETC / "tasks") + "/", str(TASK_SCRIPTS) + "/")
+                            .replace(str(OLD_ETC / "webhooks") + "/", str(HOOK_SCRIPTS) + "/"))
+                if new_text != text:
+                    unit.write_text(new_text)
+                    changed_units += 1
+        # Package timers whose schedule was changed here: the drop-in gets this plugin's name.
+        for drop in TASK_UNITS.glob(f"*.d/{OLD_OVERRIDE}"):
+            if drop.is_file() and not drop.is_symlink():
+                target = drop.with_name(OVERRIDE_NAME)
+                if not target.exists():
+                    target.write_text(drop.read_text(errors="replace").replace(OLD_MARK, TASK_MARK))
+                drop.unlink()
+                changed_units += 1
+    if changed_units:
+        done.append(f"updated {changed_units} task units")
+    # The alerts check and the webhook listener ran Settings' helper: replace them with this plugin's, as they were.
+    if has_systemd():
+        watch_on = systemctl("is-enabled", "cockpit-settings-task-watch.timer") == "enabled"
+        listener_on = systemctl("is-enabled", "cockpit-settings-webhooks.service") == "enabled"
+        for unit in OLD_UNITS:
+            if (TASK_UNITS / unit).exists():
+                tool(["systemctl", "disable", "--now", unit], timeout=60)
+                (TASK_UNITS / unit).unlink(missing_ok=True)
+        tool(["systemctl", "daemon-reload"], timeout=60)
+        if watch_on:
+            (TASK_UNITS / f"{WATCH_UNIT}.service").write_text(WATCH_SERVICE)
+            (TASK_UNITS / f"{WATCH_UNIT}.timer").write_text(WATCH_TIMER)
+            tool(["systemctl", "daemon-reload"], timeout=60)
+            tool(["systemctl", "enable", "--now", f"{WATCH_UNIT}.timer"], timeout=60)
+            done.append("failure alerts check moved")
+        if listener_on:
+            (TASK_UNITS / f"{LISTENER_UNIT}.service").write_text(LISTENER_SERVICE)
+            tool(["systemctl", "daemon-reload"], timeout=60)
+            tool(["systemctl", "enable", f"{LISTENER_UNIT}.service"], timeout=60)
+            tool(["systemctl", "restart", f"{LISTENER_UNIT}.service"], timeout=60)
+            done.append("webhook listener moved")
+        if changed_units:
+            tool(["systemctl", "daemon-reload"], timeout=60)
+    marker.write_text(str(int(time.time())))
+    if done:
+        log_change("moved scheduled tasks and webhooks over from Settings", "\n".join(done), "Scheduled tasks")
+    return {"done": done}
+
+
+def main(args):
+    if os.geteuid() != 0:
+        raise RuntimeError("Administrative access is required.")
+    def request(limit=64 * 1024):
+        value = json.loads(sys.stdin.read(limit) or "{}")
+        if not isinstance(value, dict):
+            raise RuntimeError("Invalid request.")
+        return value
+    if args == ["version"]:
+        return {"version": VERSION}
+    if args == ["migrate"]:
+        return migrate()
+    if args == ["tasks"]:
+        return list_tasks()
+    if len(args) == 3 and args[0] == "logs" and args[2].isdigit():
+        return activity(args[1], int(args[2]))
+    if len(args) == 2 and args[0] == "log":
+        return read_log(args[1])
+    if args == ["about"]:
+        return about()
+    if len(args) == 3 and args[0] == "task-output":
+        return task_output(args[1], args[2])
+    if args == ["hooks"]:
+        return list_hooks()
+    if args == ["webhook-serve"]:
+        webhook_serve()
+        return None
+    if len(args) == 2 and args[0] in ("hook-run", "hook-stop", "hook-delete", "hook-enable", "hook-disable", "hook-output") \
+            and TASK_NAME_RE.fullmatch(args[1]):
+        action = {"hook-run": hook_run, "hook-stop": hook_stop, "hook-delete": hook_delete, "hook-output": hook_output,
+                  "hook-enable": lambda n: hook_set_enabled(n, True), "hook-disable": lambda n: hook_set_enabled(n, False)}
+        return action[args[0]](args[1])
+    if len(args) == 3 and args[0] == "hook-output" and TASK_NAME_RE.fullmatch(args[1]):
+        return hook_output(args[1], args[2])
+    if args == ["hook-save"]:
+        return hook_save(request())
+    if args == ["listener-save"]:
+        return listener_save(request())
+    if len(args) == 2 and args[0] == "task-restore":
+        return restore_schedule(args[1])
+    if args == ["task-watch"]:
+        return task_watch()
+    if args == ["task-alerts-test"]:
+        return test_alert()
+    if args == ["task-alerts-save"]:
+        return save_alerts(request(16 * 1024))
+    if len(args) == 2 and args[0] in ("task-run", "task-output", "task-pause", "task-resume", "task-delete", "task-stop"):
+        action = {"task-run": task_run, "task-output": task_output, "task-delete": task_delete, "task-stop": task_stop,
+                  "task-pause": lambda i: set_task_paused(i, True), "task-resume": lambda i: set_task_paused(i, False)}
+        return action[args[0]](args[1])
+    if args == ["task-save"]:
+        return task_save(request())
+    if args == ["task-preview"]:
+        return task_preview(request())
+    raise RuntimeError("Unknown command.")
+
+
+if __name__ == "__main__":
+    try:
+        result = main(sys.argv[1:])
+        if result is not None:
+            print(json.dumps(result))
+    except Exception as exc:  # the page shows the message
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)

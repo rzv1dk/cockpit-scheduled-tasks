@@ -1,0 +1,45 @@
+{
+    "version": 0,
+    "requires": {
+        "cockpit": "300"
+    },
+    "menu": {
+        "index": {
+            "label": "Scheduled Tasks",
+            "order": 42,
+            "keywords": [
+                {
+                    "matches": [
+                        "scheduled tasks",
+                        "tasks",
+                        "schedule",
+                        "timer",
+                        "timers",
+                        "systemd timer",
+                        "cron",
+                        "crontab",
+                        "jobs",
+                        "alerts",
+                        "automation"
+                    ]
+                }
+            ]
+        },
+        "webhooks": {
+            "label": "Webhooks",
+            "order": 43,
+            "keywords": [
+                {
+                    "matches": [
+                        "webhook",
+                        "webhooks",
+                        "hook",
+                        "trigger",
+                        "http trigger",
+                        "automation"
+                    ]
+                }
+            ]
+        }
+    }
+}
