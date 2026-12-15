@@ -1,4 +1,4 @@
-/* Cloud Sync – same palette and layout as Storage Console. No external fonts or assets. */
+/* Shared palette and layout for the plugins in this collection. No external fonts or assets. */
 :root {
     --bg: #eef1f5;
     --panel: #ffffff;
