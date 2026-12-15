@@ -19,7 +19,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 RUNNER = "/usr/local/sbin/cockpit-scheduled-tasks-runner"
 ETC = Path("/etc/cockpit-scheduled-tasks")
 STATE = Path("/var/lib/cockpit-scheduled-tasks")
@@ -650,7 +650,7 @@ def list_tasks():
     alerts = alert_settings()
     return {"tasks": tasks, "accounts": task_accounts(), "systemd": has_systemd(),
             "cron": bool(cron_files()) or CRONTAB_DIR.is_dir(), "timezone": server_timezone(),
-            "alerts": {"enabled": alerts["enabled"], "url": alerts["url"], "hasToken": bool(alerts["token"])}}
+            "alerts": {"enabled": alerts["enabled"], "url": alerts["url"], "hasToken": bool(alerts["token"]), "shared": shared_notifications()}}
 
 
 def server_timezone():
@@ -1168,6 +1168,9 @@ WantedBy=timers.target
 
 
 def save_alerts(request):
+    shared = shared_notifications()
+    if shared and shared["enabled"] and shared["tasks"]:
+        raise RuntimeError("Failure alerts are set in Updates > Settings > Notifications, for every plugin.")
     current = alert_settings()
     enabled = request.get("enabled") is True
     url = (request.get("url") or "").strip()
@@ -1205,8 +1208,48 @@ def test_alert():
     return {"sent": True}
 
 
+# Updates' notification service (cockpit-notify) sends alerts for every plugin. Once it is installed and sends
+# task failures, this plugin's own alerts check hands over to it and turns itself off.
+NOTIFY = Path("/usr/local/sbin/cockpit-notify")
+
+
+def shared_notifications():
+    if not NOTIFY.is_file():
+        return None
+    try:
+        status = json.loads(tool([str(NOTIFY), "status"]).stdout)
+    except (ValueError, RuntimeError, OSError):
+        return {"installed": True, "enabled": False, "tasks": False}
+    return {"installed": True, "enabled": status.get("enabled") is True, "tasks": (status.get("events") or {}).get("tasks") is not False}
+
+
+def hand_over_alerts():
+    """Turn this plugin's own alerts off when the shared notifications send task failures.
+    Returns "" (not shared), "shared" (already handed over) or "handed" (just turned this plugin's alerts off)."""
+    shared = shared_notifications()
+    if not shared or not shared["enabled"] or not shared["tasks"]:
+        return ""
+    if not (TASK_UNITS / f"{WATCH_UNIT}.timer").exists():
+        return "shared"
+    if True:
+        if has_systemd():
+            tool(["systemctl", "disable", "--now", f"{WATCH_UNIT}.timer"])
+        for suffix in (".timer", ".service"):
+            (TASK_UNITS / f"{WATCH_UNIT}{suffix}").unlink(missing_ok=True)
+        if has_systemd():
+            tool(["systemctl", "daemon-reload"])
+        current = alert_settings()
+        if current["enabled"]:
+            TASK_ALERTS.write_text(json.dumps({**current, "enabled": False}))
+            TASK_ALERTS.chmod(0o600)
+            log_change("alerts handed over", "Failure alerts are now sent by Updates > Settings > Notifications, for every plugin.")
+    return "handed"
+
+
 def task_watch():
     """Run by the watch timer: send one alert for each task run that failed since the last check."""
+    if hand_over_alerts():
+        return {"sent": 0, "shared": True}
     settings = alert_settings()
     if not settings["enabled"] or not settings["url"]:
         return {"sent": 0}
@@ -1316,6 +1359,8 @@ def migrate():
     became its own plugin. Tasks keep running throughout: they are plain systemd timers and cron jobs; only the
     folders their scripts live in, and the names of the alerts check and webhook listener, change. Safe to repeat."""
     done = []
+    if hand_over_alerts() == "handed":
+        done.append("alerts handed over to Updates' notifications")
     marker = STATE / "migrated-from-settings"
     if marker.exists():
         return {"done": done}

@@ -61,6 +61,7 @@ const HOOKS = {systemd: true, timezone: "Etc/UTC", accounts: ["root", "tester"],
              urls: ["https://100.64.0.5:9091/hook/" + "t".repeat(43)], last: null, result: null, lastCall: null}]};
 const RUNS = [{id: "a".repeat(32), start: NOW - 80000, end: NOW - 79990, result: "success", exit: "0", lines: 3},
               {id: "b".repeat(32), start: NOW - 166400, end: NOW - 162800, result: "timeout", exit: null, lines: 9}];
+window.kitTestConfirm = q => { (window.confirmed = window.confirmed || []).push(q.title); return true; };
 window.stubSpawn = (argv, input) => {
     window.ranCommands.push(argv);
     if (argv[0] === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v1.0.0"}) : "9.9.9\n";
@@ -68,7 +69,7 @@ window.stubSpawn = (argv, input) => {
     const runner = argv.indexOf("/usr/local/sbin/cockpit-scheduled-tasks-runner");
     if (runner >= 0) {
         const [command, arg] = argv.slice(runner + 1);
-        if (command === "tasks") return JSON.stringify(TASKS);
+        if (command === "tasks") return JSON.stringify(window.alertsShared ? {...TASKS, alerts: {...TASKS.alerts, shared: window.alertsShared}} : TASKS);
         if (command === "logs") {
             window.logArgs = argv.slice(runner + 2);
             return JSON.stringify(argv[runner + 2] === "webhooks" ? {timezone: "Etc/UTC", hours: 24, truncated: false, entries: [
@@ -151,7 +152,7 @@ with tempfile.TemporaryDirectory() as folder:
     hooks_base = base.replace("index.html", "webhooks.html")
     errors = []
     with sync_playwright() as p:
-        browser = p.chromium.launch(channel="chrome", args=["--no-sandbox"])
+        browser = (p.webkit.launch() if os.environ.get("UI_BROWSER") == "webkit" else p.chromium.launch(channel="chrome", args=["--no-sandbox"]))
         page = browser.new_page(viewport={"width": 1280, "height": 900})
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
@@ -179,8 +180,9 @@ with tempfile.TemporaryDirectory() as folder:
         assert page.locator(".panel:has-text('Coming up') .ov-row").count() >= 3 and page.locator(".panel:has-text('Recently run') .ov-row").count() >= 3
         shots(page, "overview", ready=".ov-cols")
         page.wait_for_selector(".pu >> text=Update available: v9.9.9 (main branch)", timeout=10000)
-        page.once("dialog", lambda d: d.accept())
+        page.evaluate("delete window.kitTestConfirm")  # the real dialog, once
         page.click(".pu button:text-is('Update now')")
+        page.click(".ck-dialog button.ck-ok")
         page.wait_for_selector(".pu >> text=Finished: reload Cockpit to load the new version", timeout=10000)
         assert ["/usr/local/sbin/cockpit-plugins-update", "--user", "tester", "--only", "scheduled-tasks"] in page.evaluate("window.ranCommands")
         page.click("button:text-is('See failed tasks')")
@@ -284,6 +286,12 @@ with tempfile.TemporaryDirectory() as folder:
         page.wait_for_function("window.jumped === '/cockpit-webhooks'", timeout=10000)
         page.goto(f"{base}?n=58#/webhooks")
         page.wait_for_function("window.jumped === '/cockpit-webhooks'", timeout=10000)
+        # With Updates' notifications sending task failures, the alerts panel points there instead.
+        page.add_init_script("window.alertsShared = {installed: true, enabled: true, tasks: true};")
+        page.goto(f"{base}?n=88#/settings")
+        page.wait_for_selector(".panel:has-text('Failure alerts') button:text-is('Open Notifications')", timeout=10000)
+        assert page.locator("input[aria-label='Send alerts to']").count() == 0
+        # Deleting a task asks first, with the kit's dialog.
         # Limited access: only the lock screen, and nothing is read.
         locked = browser.new_page(viewport={"width": 1280, "height": 900})
         locked.on("pageerror", lambda e: errors.append(str(e)))

@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "1.3.0";
+const VERSION = "1.4.0";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -54,12 +54,7 @@ const state = {
     tasks: null, tasksError: "", tasksBusy: false, taskFilter: "all", taskSearch: "", taskOutput: null, taskWorking: "",
     logs: null, logsError: "", logsBusy: false, logType: "all", logHours: 24, logSearch: "", about: null,
 };
-function toast(message, bad = false) {
-    let box = document.querySelector(".toasts");
-    if (!box) { box = h("div", { class: "toasts" }); document.body.append(box) }
-    const t = h("div", { class: `toast ${bad ? "bad" : ""}`, role: "status" }, message);
-    box.append(t); setTimeout(() => t.remove(), bad ? 10000 : 4000);
-}
+const toast = (message, bad = false) => Kit.toast(message, bad);
 function modal(title, content, label, action) {
     const err = h("div", { class: "err", role: "alert" });
     const submit = action ? button(label, save, { kind: "primary" }) : null;
@@ -127,8 +122,10 @@ function taskMatches(t, f = state.taskFilter, query = state.taskSearch) {
     return !q || [t.name, t.command, t.user, t.when, t.source, t.owner].some(v => String(v || "").toLowerCase().includes(q));
 }
 async function taskDo(t, action, run = null) {
-    if (action === "delete" && !window.confirm(`Delete "${t.name}"? ${t.kind === "cron" ? "The line is removed from the account's crontab." : "Its timer, service and script are removed."}`)) return;
-    if (action === "stop" && !window.confirm(`Stop "${t.name}" now? The run is ended and counted as stopped.`)) return;
+    if (action === "delete" && !await Kit.confirm({ title: `Delete ${t.name}`, danger: true, confirmLabel: "Delete",
+        message: t.kind === "cron" ? "The line is removed from the account's crontab." : "Its timer, service and script are removed." })) return;
+    if (action === "stop" && !await Kit.confirm({ title: `Stop ${t.name}`, confirmLabel: "Stop", danger: true,
+        message: "The run is ended now and counted as stopped." })) return;
     state.taskWorking = `${t.id}:${action}`; render();
     try {
         const result = await SYS.taskAction(action, t.id, run);
@@ -222,6 +219,12 @@ function taskHistory(out) {
 function alertsPanel() {
     const a = state.tasks?.alerts;
     if (!a || !state.tasks.systemd) return null;
+    const shared = a.shared;
+    if (shared && shared.enabled && shared.tasks)
+        return panel("Failure alerts", h("p", {}, badge("On", "ok"), " Failed tasks are reported by Updates' notifications, with the other plugins' alerts."),
+            h("div", { class: "toolbar" }, button("Open Notifications", () => cockpit.jump("/cockpit-settings/settings"))));
+    const sharedNote = shared ? h("p", { class: "help" }, "Updates can send alerts for every plugin from one place (Updates > Settings > Notifications). ",
+        "Once it sends task failures, this plugin's own alerts below turn off.", " ", h("a", { href: "#", onclick: e => { e.preventDefault(); cockpit.jump("/cockpit-settings/settings") } }, "Open Notifications")) : null;
     const enabled = h("input", { type: "checkbox", checked: a.enabled });
     const url = h("input", { type: "text", value: a.url, placeholder: "https://ntfy.sh/your-private-topic", "aria-label": "Send alerts to" });
     const token = h("input", { type: "password", placeholder: a.hasToken ? "Saved (leave blank to keep)" : "Optional", "aria-label": "Access token", autocomplete: "off" });
@@ -235,7 +238,7 @@ function alertsPanel() {
         } catch (e) { toast(e.message, true) }
         finally { state.alertsBusy = false; render() }
     };
-    return panel("Failure alerts",
+    return panel("Failure alerts", sharedNote,
         h("p", { class: "help" }, "Every 10 minutes, Scheduled Tasks checks for tasks whose last run failed or timed out since the last check, and sends one message for each to the address below, for example an ntfy topic (the ntfy app shows it on your phone). Choose a hard-to-guess topic name: anyone who knows it can read the messages."),
         h("div", { class: "form" },
             h("div", { class: "frow" }, h("label", { class: "lbl" }, ""), h("div", { class: "ctl" }, h("label", { class: "check" }, enabled, " Send an alert when a task fails"))),
@@ -618,7 +621,12 @@ const openNetwork = page => cockpit.jump(`${NETWORK}/${page}`);
 const WEBHOOKS = "/cockpit-webhooks";
 const OLD_WEBHOOKS_LINK = /webhooks\.html$/.test(window.location.pathname);
 const BRAND = ["Scheduled Tasks", "tasks"];
-const NAV = [["overview", "Overview", "overview"], ["tasks", "Tasks", "tasks"], ["logs", "Logs", "logs"], ["settings", "Settings", "settings"]];
+const NAV = [
+    ["", [["overview", "Overview", "overview"]]],
+    ["Schedule", [["tasks", "Tasks", "tasks"]]],
+    ["System", [["logs", "Logs", "logs"], ["settings", "Settings", "settings"]]],
+];
+const NAV_IDS = NAV.flatMap(([, items]) => items.map(([id]) => id));
 const pages = { overview: overviewPage, tasks: tasksPage, logs: logsPage, settings: settingsPage };
 function loadPage() {
     if (state.admin !== true) return;
@@ -627,13 +635,7 @@ function loadPage() {
     if (state.page === "settings") void loadAbout();
 }
 async function refresh() { loadPage() }
-function lockedView() {
-    return h("div", { class: "locked" }, h("div", { class: "panel" }, h("div", { class: "panel-body" },
-        h("div", { class: "locked-icon" }, icon("lock")),
-        h("h1", {}, "Administrative access needed"),
-        h("p", {}, `${BRAND[0]} runs and changes commands as any account on this server, so it only opens with administrative access.`),
-        h("p", { class: "sub" }, "Use Turn on administrative access (Limited access) in Cockpit's top bar. This page opens as soon as it's on."))));
-}
+const lockedView = () => Kit.lockScreen(BRAND[0], "runs and changes commands as any account on this server");
 function render() {
     const root = document.getElementById("app");
     if (!root) return;
@@ -647,14 +649,15 @@ function render() {
             state.admin === true ? iconBtn("refresh", "Reload", refresh) : null),
         state.admin !== true ? h("div", { class: "main locked-main" }, state.admin === null ? h("p", { class: "locked" }, "Loading…") : lockedView())
             : h("div", { class: "main" },
-                h("nav", { class: "sidebar" }, NAV.map(([id, label, ic]) => h("a", { class: state.page === id ? "active" : "", href: `#/${id}`,
-                    onclick: e => { e.preventDefault(); cockpit.location.go([id]) } }, icon(ic), h("span", {}, label)))),
+                h("nav", { class: "sidebar" }, NAV.map(([section, items]) => [section ? h("div", { class: "sec" }, section) : null,
+                    items.map(([id, label, ic]) => h("a", { class: state.page === id ? "active" : "", href: `#/${id}`,
+                        onclick: e => { e.preventDefault(); cockpit.location.go([id]) } }, icon(ic), h("span", {}, label)))])),
                 h("main", { class: "content" }, pages[state.page]())));
 }
 function route() {
     const p = cockpit.location.path[0];
     if (OLD_WEBHOOKS_LINK || p === "webhooks") { cockpit.jump(WEBHOOKS); return }
-    state.page = NAV.some(([id]) => id === p) ? p : NAV[0][0];
+    state.page = NAV_IDS.includes(p) ? p : NAV_IDS[0];
     render();
     loadPage();
 }
