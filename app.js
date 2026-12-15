@@ -221,7 +221,7 @@ function alertsPanel() {
     if (!a || !state.tasks.systemd) return null;
     const shared = a.shared;
     if (shared && shared.enabled && shared.tasks)
-        return panel("Failure alerts", h("p", {}, badge("On", "ok"), " Failed tasks are reported by Updates' notifications, with the other plugins' alerts."),
+        return panel("Alerts", h("p", {}, badge("On", "ok"), " Failed tasks are reported by Updates' notifications, with the other plugins' alerts."),
             h("div", { class: "toolbar" }, button("Open Notifications", () => cockpit.jump("/cockpit-settings/settings"))));
     const sharedNote = shared ? h("p", { class: "help" }, "Updates can send alerts for every plugin from one place (Updates > Settings > Notifications). ",
         "Once it sends task failures, this plugin's own alerts below turn off.", " ", h("a", { href: "#", onclick: e => { e.preventDefault(); cockpit.jump("/cockpit-settings/settings") } }, "Open Notifications")) : null;
@@ -238,7 +238,7 @@ function alertsPanel() {
         } catch (e) { toast(e.message, true) }
         finally { state.alertsBusy = false; render() }
     };
-    return panel("Failure alerts", sharedNote,
+    return panel("Alerts", sharedNote,
         h("p", { class: "help" }, "Every 10 minutes, Scheduled Tasks checks for tasks whose last run failed or timed out since the last check, and sends one message for each to the address below, for example an ntfy topic (the ntfy app shows it on your phone). Choose a hard-to-guess topic name: anyone who knows it can read the messages."),
         h("div", { class: "form" },
             h("div", { class: "frow" }, h("label", { class: "lbl" }, ""), h("div", { class: "ctl" }, h("label", { class: "check" }, enabled, " Send an alert when a task fails"))),
@@ -502,8 +502,6 @@ function overviewPage() {
     const upcoming = list.filter(t => t.enabled && t.next).sort((a, b) => a.next - b.next).slice(0, 6);
     const recent = list.filter(t => t.last).sort((a, b) => b.last - a.last).slice(0, 6);
     const open = filter => { state.taskFilter = filter; cockpit.location.go(["tasks"]) };
-    const tile = (ic, color, label, value, sub, action) => h("button", { type: "button", class: "tile", onclick: action },
-        h("span", { class: `tic ${color}` }, icon(ic)), h("span", {}, h("div", { class: "ts" }, label), h("div", { class: "tt big" }, value), sub ? h("div", { class: "ts" }, sub) : null));
     const rows = (tasks, when, empty) => tasks.length ? h("table", { class: "grid ov-table" },
         h("tbody", {}, tasks.map(t => h("tr", { class: "ov-row", onclick: () => { state.taskSearch = t.name; open("all") } },
             h("td", {}, h("div", { class: "name" }, t.name), h("div", { class: "sub" }, t.when || t.source || "")),
@@ -515,13 +513,12 @@ function overviewPage() {
         failed.length ? banner("bad", h("b", {}, `${failed.length} task${failed.length === 1 ? "" : "s"} failed on the last run: `),
             failed.slice(0, 4).map(t => t.name).join(", "), failed.length > 4 ? ` and ${failed.length - 4} more` : "", ". ",
             button("See failed tasks", () => open("failed"))) : null,
-        h("div", { class: "tiles ov-tiles" },
-            tile("tasks", "c-blue", "Scheduled tasks", String(list.length), `${list.filter(t => t.createdHere).length} created here`, () => open("all")),
-            tile("warn", failed.length ? "c-amber" : "c-green", "Failed", String(failed.length), failed.length ? "on their last run" : "No failures", () => open("failed")),
-            tile("play", "c-teal", "Running now", String(running.length), running.length ? running.map(t => t.name).slice(0, 2).join(", ") : "Nothing running", () => open("all")),
-            tile("pause", "c-slate", "Disabled", String(disabled.length), disabled.length ? "kept, but not run" : "All enabled", () => open("paused")),
-            tile("bell", data.alerts?.enabled ? "c-violet" : "c-slate", "Failure alerts", data.alerts?.enabled ? "On" : "Off",
-                data.alerts?.enabled ? "a message when a task fails" : "Turn on in Settings", () => cockpit.location.go(["settings"]))),
+        Kit.tiles([
+            { icon: icon("tasks"), color: "blue", label: "Scheduled tasks", value: String(list.length), sub: `${list.filter(t => t.createdHere).length} created here`, onclick: () => open("all") },
+            { icon: icon("warn"), color: failed.length ? "amber" : "green", label: "Failed", value: String(failed.length), sub: failed.length ? "on their last run" : "No failures", onclick: () => open("failed") },
+            { icon: icon("play"), color: "teal", label: "Running now", value: String(running.length), sub: running.length ? running.map(t => t.name).slice(0, 2).join(", ") : "Nothing running", onclick: () => open("all") },
+            { icon: icon("pause"), color: "slate", label: "Disabled", value: String(disabled.length), sub: disabled.length ? "kept, but not run" : "All enabled", onclick: () => open("paused") },
+            { icon: icon("bell"), color: data.alerts?.enabled || data.alerts?.shared?.enabled ? "violet" : "slate", label: "Failure alerts", value: data.alerts?.enabled || (data.alerts?.shared?.enabled && data.alerts.shared.tasks) ? "On" : "Off", sub: data.alerts?.enabled ? "a message when a task fails" : "Turn on in Settings", onclick: () => cockpit.location.go(["settings"]) }], "Status"),
         h("div", { class: "ov-cols" },
             panel("Coming up", rows(upcoming, t => whenText(t.next), "Nothing is scheduled.")),
             panel("Recently run", rows(recent, t => whenText(t.last), "Nothing has run yet."))),
@@ -608,7 +605,7 @@ function aboutPanel() {
             ". Removing it leaves your tasks running; it turns off failure alerts, which need its helper."));
 }
 function settingsPage() {
-    return [title("Settings", "Alerts when a task fails, and where things are kept."),
+    return [title("Settings", "Alerts, and where things are kept."),
         state.tasksError ? banner("bad", state.tasksError) : null,
         state.tasks ? alertsPanel() : h("p", {}, state.tasksBusy ? "Loading…" : ""),
         aboutPanel()];

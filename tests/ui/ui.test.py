@@ -173,9 +173,9 @@ with tempfile.TemporaryDirectory() as folder:
         # Scheduled tasks: owners, states and results show; actions line up; filters, output and the dialogs work.
         # Overview: the summary tiles, what failed, what runs next and what ran last.
         page.goto(f"{base}?n=29")
-        page.wait_for_selector(".tile:has-text('Scheduled tasks') >> text=7", timeout=10000)
-        assert page.locator(".tile:has-text('Failed') .tt").inner_text() == "1" and page.locator(".tile:has-text('Running now') .tt").inner_text() == "1"
-        assert page.locator(".tile:has-text('Disabled') .tt").inner_text() == "2"
+        page.wait_for_selector(".ck-tile:has-text('Scheduled tasks') >> text=7", timeout=10000)
+        assert page.locator(".ck-tile:has-text('Failed') .ck-tv").inner_text() == "1" and page.locator(".ck-tile:has-text('Running now') .ck-tv").inner_text() == "1"
+        assert page.locator(".ck-tile:has-text('Disabled') .ck-tv").inner_text() == "2"
         assert page.locator(".banner >> text=YouTube shortcuts for tester").count() == 1
         assert page.locator(".panel:has-text('Coming up') .ov-row").count() >= 3 and page.locator(".panel:has-text('Recently run') .ov-row").count() >= 3
         shots(page, "overview", ready=".ov-cols")
@@ -223,7 +223,7 @@ with tempfile.TemporaryDirectory() as folder:
         shots(page, "tasks-output", ready="pre.task-output", reload=False)
         # Alerts are under Settings: saved with the address, then a test is sent.
         page.click(".sidebar a:has-text('Settings')")
-        page.check(".panel:has-text('Failure alerts') input[type=checkbox]")
+        page.check(".panel:has(.panel-title:text-is('Alerts')) input[type=checkbox]")
         page.fill("input[aria-label='Send alerts to']", "https://ntfy.sh/example-topic")
         page.click("button:text-is('Save and send a test')")
         page.wait_for_function("window.alertTested", timeout=10000)
@@ -289,7 +289,7 @@ with tempfile.TemporaryDirectory() as folder:
         # With Updates' notifications sending task failures, the alerts panel points there instead.
         page.add_init_script("window.alertsShared = {installed: true, enabled: true, tasks: true};")
         page.goto(f"{base}?n=88#/settings")
-        page.wait_for_selector(".panel:has-text('Failure alerts') button:text-is('Open Notifications')", timeout=10000)
+        page.wait_for_selector(".panel:has(.panel-title:text-is('Alerts')) button:text-is('Open Notifications')", timeout=10000)
         assert page.locator("input[aria-label='Send alerts to']").count() == 0
         # Deleting a task asks first, with the kit's dialog.
         # Limited access: only the lock screen, and nothing is read.
