@@ -41,5 +41,7 @@ const SYS = (() => {
         if (!/^\d{8}T\d{6}Z-[0-9a-f]{8}$/.test(id || "")) throw new Error("Invalid log ID.");
         return JSON.parse(await run([RUNNER, "log", id]));
     }
-    return { about, logs, log, tasks, taskAction, alertsSave, alertsTest, taskSave, taskPreview, version };
+    const settingsExport = async () => JSON.parse(await run([RUNNER, "settings-export"]));
+    const settingsImport = async (data, replace) => JSON.parse(await runWith([RUNNER, "settings-import"], { data, replace }));
+    return { settingsExport, settingsImport, about, logs, log, tasks, taskAction, alertsSave, alertsTest, taskSave, taskPreview, version };
 })();

@@ -143,3 +143,45 @@ assert str(old) in (units / "other.service").read_text(), "units that aren't our
 assert any("updated 2 task units" in d for d in result["done"]), result
 assert m.migrate() == {"done": []}, "a second run changes nothing"
 print("Moving over from Settings tests passed.")
+
+# Export and import: the tasks made here, checked as when saved on the page.
+import tempfile as _tf
+with _tf.TemporaryDirectory() as units:
+    m.TASK_UNITS = Path(units)
+    (m.TASK_UNITS / f"{m.TASK_PREFIX}backup.timer").write_text("[Timer]\nOnCalendar=*-*-* 02:30:00\nPersistent=true\n")
+    m.list_tasks = lambda: {"tasks": [
+        {"id": f"timer:{m.TASK_PREFIX}backup.timer", "kind": "timer", "unit": f"{m.TASK_PREFIX}backup.timer", "createdHere": True,
+         "description": "Nightly backup", "user": "root", "command": "echo backup", "persistent": True, "enabled": True, "paused": False,
+         "options": {"timeLimit": 30, "randomDelay": 0, "workdir": "", "env": ["A=1"]}},
+        {"id": "timer:apt-daily.timer", "kind": "timer", "unit": "apt-daily.timer", "createdHere": False, "description": "", "user": "root",
+         "command": "x", "enabled": True},
+        {"id": "crontab:alice:1", "kind": "cron", "unit": "", "createdHere": False, "description": "", "user": "alice", "command": "y", "enabled": True}]}
+    m.alert_settings = lambda: {"enabled": True, "url": "https://ntfy.example/x", "token": "secret-token"}
+    exported = m.settings_export()
+    assert exported["plugin"] == "scheduled-tasks" and [t["name"] for t in exported["tasks"]] == ["backup"], exported
+    task = exported["tasks"][0]
+    assert task["schedule"] == {"kind": "custom", "calendar": "*-*-* 02:30:00"} and task["catchUp"] and task["timeLimit"] == 30 and task["env"] == ["A=1"]
+    assert "secret-token" not in json.dumps(exported), "the alert token stays out"
+    saved = []
+    def fake_save(request):
+        if request.get("command") == "fail":
+            raise RuntimeError("Enter the command to run.")
+        saved.append(request)
+        return {"saved": request.get("name") or request.get("id")}
+    m.task_save = fake_save
+    m.log_change = lambda *a, **k: None
+    data = {**exported, "tasks": [task, {**task, "name": "weekly-report", "command": "echo report"}, {**task, "name": "broken", "command": "fail"},
+                                  {**task, "name": "Bad Name!"}]}
+    result = m.settings_import({"data": data})
+    assert result["created"] == ["weekly-report"] and result["skipped"] == ["backup"] and [f["name"] for f in result["failed"]] == ["broken", "Bad Name!"], result
+    assert saved[-1]["name"] == "weekly-report" and saved[-1]["schedule"]["calendar"] == "*-*-* 02:30:00"
+    result = m.settings_import({"data": data, "replace": True})
+    assert result["updated"] == ["backup"] and saved[-2]["id"] == f"timer:{m.TASK_PREFIX}backup.timer", (result, saved[-2])
+    for bad in ({"data": {"plugin": "webhooks", "tasks": []}}, {"data": []}, {"data": {"plugin": "scheduled-tasks", "tasks": [{}] * 501}}):
+        try:
+            m.settings_import(bad)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"accepted {bad}")
+print("Export and import of tasks tests passed.")

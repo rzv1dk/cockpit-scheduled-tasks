@@ -28,7 +28,7 @@ const TASKS = {systemd: true, cron: true, accounts: ["root", "tester"], timezone
      owner: null, link: null, source: "/etc/systemd/system", createdHere: true, can: can(true, true, true, true, true)},
     {id: "timer:cockpit-media-youtube@tester.timer", kind: "timer", name: "YouTube shortcuts for tester", unit: "cockpit-media-youtube@tester.timer",
      description: "", command: "", user: "root", schedule: "hourly", when: "Hourly at :00", next: NOW + 600, last: NOW - 3000, result: "failed",
-     enabled: true, paused: false, owner: "Media Manager", link: "/disk-usage/youtube", source: "", createdHere: false, can: can(true, true, false, false, true)},
+     enabled: true, paused: false, owner: "Media Manager", link: "/cockpit-media-manager/youtube", source: "", createdHere: false, can: can(true, true, false, false, true)},
     {id: "timer:fstrim.timer", kind: "timer", name: "Discard unused blocks on filesystems from /etc/fstab", unit: "fstrim.timer", description: "",
      command: "/sbin/fstrim --listed-in /etc/fstab", user: "root", schedule: "weekly", when: "Weekly on Mon at 00:00", next: null, last: null,
      result: null, enabled: false, paused: false, owner: null, link: null, source: "/usr/lib/systemd/system", createdHere: false,

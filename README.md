@@ -4,6 +4,12 @@ A [Cockpit](https://cockpit-project.org/) plugin for a server's scheduled jobs: 
 
 It opens only with Cockpit's administrative access: in limited access it shows a lock screen and reads nothing.
 
+## Shared with the other plugins
+
+- **Version and one-click update in the title bar.** Next to the version number, the title bar shows whether it is the newest on GitHub (the latest release, or the main branch when that is newer). When it isn't, **Update to vX.Y.Z** installs it, with the progress in a dialog, then **Reload to finish update**. The check is kept for an hour. One-click updates need [Updates](https://github.com/rzv1dk/cockpit-updates), which installs the collection's installer.
+- **Keep logs.** Every change is recorded, with who made it, in `/var/log/cockpit-scheduled-tasks`. On the Logs page, choose how long records are kept (7 days to a year, or forever; 90 days unless changed): older ones are deleted automatically. **Clear logs** deletes them all now and keeps one record saying who cleared them.
+- **Export and import settings** (Settings): the tasks made here, to keep or to load on another server. Package timers, cron jobs and the alert token aren't included.
+
 ## Pages
 
 ### Overview

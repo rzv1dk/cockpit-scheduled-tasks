@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "1.5.1";
+const VERSION = "1.6.0";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -581,6 +581,7 @@ function logsPage() {
                 : h("p", { class: "empty" }, "Nothing in this time range."),
             data?.truncated || list.length > 500 ? h("p", { class: "help" }, "Showing the newest 500 entries. Choose a shorter time or search to narrow it.") : null),
         h("p", { class: "help" }, "Each task's own output is under History on the Tasks page. Changes made in Settings before Scheduled Tasks had its own pages are included."),
+        panel("Keep logs", Kit.logControls({ name: "Scheduled Tasks", helper: ["/usr/local/sbin/cockpit-scheduled-tasks-runner"], onChange: () => void loadLogs() })),
     ];
 }
 
@@ -609,6 +610,11 @@ function settingsPage() {
     return [title("Settings", "Alerts, and where things are kept."),
         state.tasksError ? banner("bad", state.tasksError) : null,
         state.tasks ? alertsPanel() : h("p", {}, state.tasksBusy ? "Loading…" : ""),
+        panel("Export and import", h("p", {}, "Save the tasks made here to a file, to keep or to load on another server. Package timers and cron jobs aren't included; they belong to their packages and accounts. The alert token isn't included."),
+            Kit.settingsTransfer({ name: "Scheduled Tasks", plugin: "scheduled-tasks", filename: "scheduled-tasks-settings.json",
+                exportData: SYS.settingsExport, importData: SYS.settingsImport, onDone: () => void loadTasks(),
+                describe: d => `${d.tasks?.length ?? 0} ${d.tasks?.length === 1 ? "task" : "tasks"}`,
+                note: "Imported tasks keep their schedule and on or off state, and run as the same account, which must exist here." })),
         aboutPanel()];
 }
 
@@ -639,7 +645,7 @@ function render() {
     if (!root) return;
     root.replaceChildren(
         h("header", { class: "topbar" }, h("div", { class: "brand", title: `${BRAND[0]} ${VERSION_LABEL}` },
-            h("span", { class: "logo" }, icon(BRAND[1])), BRAND[0], h("span", { class: "sub" }, `v${VERSION_LABEL}`)),
+            h("span", { class: "logo" }, icon(BRAND[1])), BRAND[0], h("span", { class: "sub" }, `v${VERSION_LABEL}`), typeof PluginUpdate === "undefined" || state.admin !== true ? null : PluginUpdate.badge({ name: "Scheduled Tasks", repo: "rzv1dk/cockpit-scheduled-tasks", installer: "scheduled-tasks", version: VERSION, versionFile: "VERSION" })),
             h("span", { class: "spacer" }),
             state.admin === false
                 ? h("span", { class: "chip warn", title: "Turn on administrative access in Cockpit's top bar" }, icon("lock"), "Limited access")
