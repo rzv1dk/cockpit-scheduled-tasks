@@ -19,7 +19,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 RUNNER = "/usr/local/sbin/cockpit-scheduled-tasks-runner"
 ETC = Path("/etc/cockpit-scheduled-tasks")
 STATE = Path("/var/lib/cockpit-scheduled-tasks")

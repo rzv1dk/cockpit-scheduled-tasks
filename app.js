@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "1.6.1";
+const VERSION = "1.6.2";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -157,13 +157,12 @@ function taskRow(t) {
                 ? cockpit.location.go([t.link.slice(2)]) : cockpit.jump(t.link) } }, `Managed by ${t.owner}`) : `Managed by ${t.owner}`) : t.source)),
         h("td", {}, t.when, h("div", { class: "sub" }, kindText || h("span", {}, "cron ", h("span", { class: "mono" }, t.schedule)), ` · as ${t.user}`)),
         h("td", {}, h("div", {}, h("span", { class: "sub" }, "Next "), t.enabled ? whenText(t.next) : badge("Disabled", t.paused ? "warn" : "")),
-            h("div", {}, h("span", { class: "sub" }, "Last "), whenText(t.last))),
-        h("td", {}, result || h("span", { class: "sub" }, "—")),
+            h("div", {}, h("span", { class: "sub" }, "Last "), whenText(t.last), result ? [" ", result] : null)),
         h("td", { class: "act" }, h("div", { class: "row-actions task-actions" },
-            running && t.can.stop ? act("stop", "Stop", { kind: "danger" }) : t.can.run ? act("run", "Run now", { disabled: busy || running }) : slot("Run now"),
-            t.can.pause ? act(t.enabled ? "pause" : "resume", t.enabled ? "Disable" : "Enable") : slot("Disable"),
+            running && t.can.stop ? act("stop", "Stop", { kind: "danger" }) : t.can.run ? act("run", "Run", { disabled: busy || running, title: "Run it now" }) : slot("Run"),
             t.can.output ? act("output", "History") : slot("History"),
             t.can.edit ? button(t.scheduleOnly ? "Schedule" : "Edit", () => taskEditor(t), { disabled: busy, title: t.scheduleOnly ? "Change when this package's timer runs" : "" }) : slot("Schedule"),
+            t.can.pause ? act(t.enabled ? "pause" : "resume", t.enabled ? "Disable" : "Enable") : slot("Disable"),
             t.can.delete ? act("delete", "Delete", { kind: "danger" }) : slot("Delete"))));
 }
 function tasksPage() {
@@ -190,8 +189,8 @@ function tasksPage() {
                 button("New task", () => taskEditor(null), { kind: "primary", disabled: !data?.systemd })),
             !data ? h("p", {}, state.tasksBusy ? "Loading scheduled tasks…" : "")
                 : list.length ? h("table", { class: "grid task-table" },
-                    h("colgroup", {}, h("col"), h("col", { class: "c-when" }), h("col", { class: "c-runs" }), h("col", { class: "c-status" }), h("col", { class: "c-act" })),
-                    h("thead", {}, h("tr", {}, h("th", {}, "Task"), h("th", {}, "Schedule"), h("th", {}, "Runs"), h("th", {}, "Last status"), h("th", {}, ""))),
+                    h("colgroup", {}, h("col"), h("col", { class: "c-when" }), h("col", { class: "c-runs" }), h("col", { class: "c-act" })),
+                    h("thead", {}, h("tr", {}, h("th", {}, "Task"), h("th", {}, "Schedule"), h("th", {}, "Runs and last result"), h("th", {}, ""))),
                     h("tbody", {}, list.map(taskRow)))
                 : h("p", { class: "empty" }, "No scheduled tasks match.")),
         out ? taskHistory(out) : null,

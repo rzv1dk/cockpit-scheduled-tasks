@@ -203,7 +203,7 @@ with tempfile.TemporaryDirectory() as folder:
         assert page.locator(".task-table tr:has-text('Container auto-update') button:text-is('Stop')").count() == 1, "a running task offers Stop"
         assert page.locator(".task-table tr:has-text('cron.daily') >> text=Runs 3 scripts: apt-compat, dpkg, logrotate").count() == 1
         assert page.locator("text=in the server's time zone, Etc/UTC").count() == 1
-        assert page.locator(".task-table th:text-is('Last status')").count() == 1
+        assert page.locator(".task-table th:text-is('Runs and last result')").count() == 1
         for column in range(1, 6):  # three over two, or five in a row
             rights = page.locator(f".task-table tbody tr .task-actions > :nth-child({column})").evaluate_all(
                 "els => els.map(e => Math.round(e.getBoundingClientRect().right))")
