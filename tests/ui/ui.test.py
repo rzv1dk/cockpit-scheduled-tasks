@@ -234,6 +234,13 @@ with tempfile.TemporaryDirectory() as folder:
         page.wait_for_function("window.alertTested", timeout=10000)
         assert page.evaluate("window.savedAlerts") == {"enabled": True, "url": "https://ntfy.sh/example-topic"}
         assert page.locator(".panel:has-text('About') .mono:text-is('/etc/cockpit-scheduled-tasks/tasks')").count() == 1
+        # Importing shows each task and the account it would run as before anything is created.
+        page.set_input_files("input[aria-label='Settings file']", files=[{"name": "tasks.json", "mimeType": "application/json",
+            "buffer": b'{"plugin": "scheduled-tasks", "tasks": [{"name": "fetch", "user": "root"}, {"name": "<b>report</b>", "user": "tester"}]}'}])
+        page.wait_for_selector(".ck-dialog >> text=holds 2 tasks: fetch (as root), <b>report</b> (as tester)", timeout=10000)
+        assert page.locator(".ck-dialog b").count() == 0, "names are shown as text"
+        page.click(".ck-dialog button:text-is('Cancel')")
+        assert not any(c[1:2] == ["settings-import"] for c in page.evaluate("window.ranCommands")), "nothing imported on Cancel"
         # Logs: changes (including ones made in Settings before the move) and runs, filtered, with a change's details.
         page.click(".sidebar a:has-text('Logs')")
         page.wait_for_selector(".log-table >> text=created task nightly-report", timeout=10000)

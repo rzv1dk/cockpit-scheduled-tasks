@@ -605,14 +605,21 @@ function aboutPanel() {
             h("a", { href: "#", onclick: e => { e.preventDefault(); cockpit.jump("/cockpit-updates/plugins") } }, "Updates > Plugins"),
             ". Removing it leaves your tasks running; it turns off failure alerts, which need its helper."));
 }
+/* What a settings file holds, shown before it is imported: each task's name and the account it runs as, since
+   importing creates tasks that run commands as those accounts, root among them. */
+function importSummary(d) {
+    const tasks = Array.isArray(d?.tasks) ? d.tasks : [];
+    const named = tasks.slice(0, 12).map(t => `${String(t?.name ?? "?").slice(0, 40)} (as ${String(t?.user || "root").slice(0, 32)})`);
+    return `${tasks.length} ${tasks.length === 1 ? "task" : "tasks"}${named.length ? `: ${named.join(", ")}` : ""}${tasks.length > 12 ? ` and ${tasks.length - 12} more` : ""}`;
+}
 function settingsPage() {
     return [title("Settings", "Alerts, and where things are kept."),
         state.tasksError ? banner("bad", state.tasksError) : null,
         state.tasks ? alertsPanel() : h("p", {}, state.tasksBusy ? "Loading…" : ""),
-        panel("Export and import", h("p", {}, "Save the tasks made here to a file, to keep or to load on another server. Package timers and cron jobs aren't included; they belong to their packages and accounts. The alert token isn't included."),
+        panel("Export and import", h("p", {}, "Save the tasks made here to a file, to keep or to load on another server. Package timers and cron jobs aren't included; they belong to their packages and accounts. The alert token isn't included; tasks' commands and environment variables are, so keep the file private."),
             Kit.settingsTransfer({ name: "Scheduled Tasks", plugin: "scheduled-tasks", filename: "scheduled-tasks-settings.json",
                 exportData: SYS.settingsExport, importData: SYS.settingsImport, onDone: () => void loadTasks(),
-                describe: d => `${d.tasks?.length ?? 0} ${d.tasks?.length === 1 ? "task" : "tasks"}`,
+                describe: importSummary,
                 note: "Imported tasks keep their schedule and on or off state, and run as the same account, which must exist here." })),
         aboutPanel()];
 }
