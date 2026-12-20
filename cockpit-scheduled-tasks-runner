@@ -19,7 +19,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 RUNNER = "/usr/local/sbin/cockpit-scheduled-tasks-runner"
 ETC = Path("/etc/cockpit-scheduled-tasks")
 STATE = Path("/var/lib/cockpit-scheduled-tasks")
@@ -73,7 +73,11 @@ class HTTPSRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, url):
         if urllib.parse.urlparse(url).scheme != "https":
             raise RuntimeError("Refusing a non-HTTPS redirect.")
-        return super().redirect_request(req, fp, code, msg, headers, url)
+        new = super().redirect_request(req, fp, code, msg, headers, url)
+        # The access token is for the address it was saved with: a redirect to another host doesn't get it.
+        if new is not None and urllib.parse.urlparse(url).netloc.lower() != urllib.parse.urlparse(req.full_url).netloc.lower():
+            new.remove_header("Authorization")
+        return new
 
 # ---------- Scheduled tasks: systemd timers and cron jobs ----------
 # New tasks are systemd timers: cockpit-task-NAME.timer runs cockpit-task-NAME.service, which
@@ -95,7 +99,8 @@ WATCH_UNIT = "cockpit-scheduled-tasks-watch"
 TIME_LIMITS = (0, 15, 30, 60, 120, 360, 720, 1440)      # minutes; 0 = no limit
 RANDOM_DELAYS = (0, 1, 5, 15, 30, 60)                   # minutes
 INVOCATION_RE = re.compile(r"[0-9a-f]{32}")
-USER_TIMER_RE = re.compile(r"[A-Za-z0-9:_.@\\-]{1,200}\.timer")
+USER_TIMER_RE = re.compile(r"[A-Za-z0-9:_.@\\][A-Za-z0-9:_.@\\-]{0,199}\.timer")  # never starts with -, read as an option
+USER_SERVICE_RE = re.compile(r"[A-Za-z0-9:_.@\\][A-Za-z0-9:_.@\\-]{0,199}\.service")
 ENV_LINE_RE = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 CRON_MACROS = {"@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *", "@monthly": "0 0 1 * *", "@weekly": "0 0 * * 0",
                "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@hourly": "0 * * * *"}
@@ -440,9 +445,117 @@ def task_options(name):
         options["randomDelay"] = int(m[1])
     if (m := re.search(r"^WorkingDirectory=(.+)$", service, re.M)) and m[1] != "~":
         options["workdir"] = m[1]
-    for m in re.finditer(r'^Environment="((?:[^"\\]|\\.)*)"$', service, re.M):
-        options["env"].append(re.sub(r"\\(.)", r"\1", m[1]).replace("%%", "%"))
+    options["env"] = unit_env(service)
+    if re.search(r"^EnvironmentFile=", service, re.M):
+        try:
+            options["env"] += env_file_read((TASK_SCRIPTS / f"{name}.env").read_text())
+        except OSError:
+            pass
     return options
+
+
+# A task's environment variables are kept in TASK_SCRIPTS/NAME.env, read only by root (systemd reads it when the task
+# starts): in the unit (Environment=, as before 1.6.3) any account could read them, in the file and through systemd.
+# Its script is root's and readable by the account it runs as, not by every account.
+ENV_FILE_LINE_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]{0,63})="((?:[^"\\]|\\.)*)"')
+UNIT_ENV_RE = re.compile(r'^Environment="((?:[^"\\]|\\.)*)"$', re.M)
+
+
+def unit_env(service):
+    """Environment variables written into a task's service by earlier versions."""
+    return [re.sub(r"\\(.)", r"\1", m[1]).replace("%%", "%") for m in UNIT_ENV_RE.finditer(service)]
+
+
+def env_file_text(env):
+    """NAME=value lines as systemd's EnvironmentFile= reads them: double quotes, with \\ " ` and $ escaped as a shell
+    would, and no % specifiers (unlike Environment= in a unit)."""
+    lines = []
+    for item in env:
+        key, value = item.split("=", 1)
+        lines.append(f'{key}="' + re.sub(r'([\\"`$])', r"\\\1", value) + '"\n')
+    return "".join(lines)
+
+
+def env_file_read(text):
+    """The variables in a task's environment file, as env_file_text writes them."""
+    found = []
+    for line in text.splitlines():
+        m = ENV_FILE_LINE_RE.fullmatch(line)
+        if m:
+            found.append(m[1] + "=" + re.sub(r"\\(.)", r"\1", m[2]))
+    return found
+
+
+def task_owner(user):
+    """Owner and group of a task's script: root, and the group of the account it runs as, so that account can read it."""
+    try:
+        return 0, (pwd.getpwnam(user).pw_gid if user != "root" else 0)
+    except KeyError:
+        return 0, 0
+
+
+def write_task_file(path, text, mode, owner):
+    """Replace a task's file in one step, private from the start: a new file, given its owner and mode before its text."""
+    fd, name = tempfile.mkstemp(prefix=".tmp-", dir=path.parent)
+    try:
+        os.fchown(fd, *owner)
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def secure_task_files():
+    """Tasks made by earlier versions: make each script root's and readable only by the account it runs as, and move
+    environment variables out of the unit into the root-only file. Safe to repeat; returns what changed."""
+    changed = []
+    if not TASK_SCRIPTS.is_dir() or TASK_SCRIPTS.is_symlink():
+        return changed
+    for script in sorted(TASK_SCRIPTS.glob("*.sh")):
+        name = script.name[:-3]
+        if not TASK_NAME_RE.fullmatch(name) or script.is_symlink() or not script.is_file():
+            continue
+        unit = TASK_UNITS / f"{TASK_PREFIX}{name}.service"
+        try:
+            service = "" if unit.is_symlink() else unit.read_text()
+        except OSError:
+            service = ""
+        user = (re.search(r"^User=(\S+)$", service, re.M) or [None, "root"])[1]
+        try:
+            owner, fd = task_owner(user), os.open(script, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(fd)
+                if (info.st_uid, info.st_gid) != owner or info.st_mode & 0o7777 != 0o750:
+                    os.fchmod(fd, 0o700)
+                    os.fchown(fd, *owner)
+                    os.fchmod(fd, 0o750)
+                    changed.append(f"{script.name}: readable only by root and {user}")
+            finally:
+                os.close(fd)
+            env = unit_env(service)
+            if env and service.startswith(TASK_MARK) and not re.search(r"^EnvironmentFile=", service, re.M):
+                env_path = TASK_SCRIPTS / f"{name}.env"
+                write_task_file(env_path, env_file_text(env), 0o600, task_owner("root"))
+                lines, placed = [], False
+                for line in service.splitlines(keepends=True):
+                    if UNIT_ENV_RE.fullmatch(line.rstrip("\n")):
+                        if not placed:
+                            lines.append(f"EnvironmentFile={env_path}\n")
+                            placed = True
+                        continue
+                    lines.append(line)
+                unit.write_text("".join(lines))
+                changed.append(f"{unit.name}: environment variables moved to {env_path}, readable only by root")
+        except OSError as error:
+            changed.append(f"{script.name}: couldn't be made private ({error})")
+    if changed:
+        if has_systemd():
+            tool(["systemctl", "daemon-reload"], timeout=60)
+        log_change("made task files private", "\n".join(changed))
+    return changed
 
 
 OVERRIDE_NAME = "cockpit-scheduled-tasks-schedule.conf"
@@ -799,7 +912,10 @@ def task_service(task):
         return unit_properties([task["unit"]], ["Id", "Unit"]).get(task["unit"], {}).get("Unit") or task["unit"][:-6] + ".service", ()
     if task["kind"] == "usertimer":
         scope = user_scope(task["user"])
-        return unit_properties([task["unit"]], ["Id", "Unit"], scope).get(task["unit"], {}).get("Unit") or task["unit"][:-6] + ".service", scope
+        service = unit_properties([task["unit"]], ["Id", "Unit"], scope).get(task["unit"], {}).get("Unit") or task["unit"][:-6] + ".service"
+        if not USER_SERVICE_RE.fullmatch(service):  # named by the account: never passed on as an option
+            raise RuntimeError("This timer's service has a name that can't be used here.")
+        return service, scope
     return task_state().get("runs", {}).get(task["id"], {}).get("unit"), ()
 
 
@@ -1019,7 +1135,7 @@ def task_delete(identifier):
     name = task["unit"][len(TASK_PREFIX):-len(".timer")]
     tool(["systemctl", "disable", "--now", task["unit"]])
     for path in (TASK_UNITS / f"{TASK_PREFIX}{name}.timer", TASK_UNITS / f"{TASK_PREFIX}{name}.service",
-                 TASK_SCRIPTS / f"{name}.sh"):
+                 TASK_SCRIPTS / f"{name}.sh", TASK_SCRIPTS / f"{name}.env"):
         path.unlink(missing_ok=True)
     tool(["systemctl", "daemon-reload"])
     data = task_state()
@@ -1068,13 +1184,15 @@ def calendar_for(schedule):
 
 def calendar_preview(expr, count=3):
     """Check a calendar expression with systemd and return its normalised form and next runs."""
-    done = tool(["systemd-analyze", "calendar", f"--iterations={count}", expr])
+    done = tool(["systemd-analyze", "calendar", f"--iterations={count}", "--", expr])  # "--": a schedule is never an option
     if done.returncode:
         raise RuntimeError("systemd doesn't understand that schedule: "
                            + (done.stderr.strip().splitlines() or ["invalid"])[-1])
     normalised = re.search(r"Normalized form:\s*(.+)", done.stdout)
+    if not normalised:
+        raise RuntimeError("systemd doesn't understand that schedule.")
     runs = re.findall(r"(?:Next elapse|Iter(?:\.|ation) #\d+):\s*(.+)", done.stdout)
-    return {"calendar": normalised[1].strip() if normalised else expr, "when": calendar_describe(normalised[1]) if normalised else expr,
+    return {"calendar": normalised[1].strip(), "when": calendar_describe(normalised[1]),
             "next": [r.strip() for r in runs if r.strip() != "never"][:count]}
 
 
@@ -1148,25 +1266,26 @@ def task_save(request):
     env = request.get("env") or []
     if not isinstance(env, list) or len(env) > 50:
         raise RuntimeError("Up to 50 environment variables.")
-    env_lines = []
     for item in env:
         m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]{0,63})=([^\x00-\x1f]{0,1000})", item if isinstance(item, str) else "")
         if not m:
             raise RuntimeError(f"Write each environment variable as NAME=value on its own line: {str(item)[:60]}")
-        value = f"{m[1]}={m[2]}".replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
-        env_lines.append(f'Environment="{value}"\n')
     old = None
     if identifier:
         old = {k: task.get(k) for k in ("user", "command", "schedule", "options")}
     catch_up = request.get("catchUp") is True
     enabled = request.get("enabled", True) is not False
     TASK_SCRIPTS.mkdir(parents=True, exist_ok=True, mode=0o755)
-    script = TASK_SCRIPTS / f"{name}.sh"
-    script.write_text(f"#!/bin/sh\n{TASK_MARK} Task {name}.\n{command.rstrip()}\n")
-    script.chmod(0o755)
+    script, env_path = TASK_SCRIPTS / f"{name}.sh", TASK_SCRIPTS / f"{name}.env"
+    # The script: root's, readable by the account it runs as only. Environment variables: in a file only root reads.
+    write_task_file(script, f"#!/bin/sh\n{TASK_MARK} Task {name}.\n{command.rstrip()}\n", 0o750, task_owner(user))
+    if env:
+        write_task_file(env_path, env_file_text(env), 0o600, task_owner("root"))
+    else:
+        env_path.unlink(missing_ok=True)
     (TASK_UNITS / f"{TASK_PREFIX}{name}.service").write_text(
         f"{TASK_MARK}\n[Unit]\nDescription={description}\n\n[Service]\nType=oneshot\nUser={user}\n"
-        f"WorkingDirectory={workdir or '~'}\n{''.join(env_lines)}"
+        f"WorkingDirectory={workdir or '~'}\n" + (f"EnvironmentFile={env_path}\n" if env else "")
         + (f"RuntimeMaxSec={limit}min\n" if limit else "") + f"ExecStart=/bin/sh {script}\n")
     (TASK_UNITS / f"{TASK_PREFIX}{name}.timer").write_text(
         f"{TASK_MARK}\n[Unit]\nDescription={description}\n\n[Timer]\nOnCalendar={calendar}\n"
@@ -1188,7 +1307,8 @@ def task_save(request):
     summary = (f"Runs as {user}, {calendar_describe(calendar) or calendar}"
                + (f", stops after {limit} minutes" if limit else "") + (f", up to {delay} minutes' random delay" if delay else "")
                + (f", in {workdir}" if workdir else "") + (", catches up missed runs" if catch_up else "")
-               + ("" if enabled else ", switched off") + ".\n" + "".join(f"{e}\n" for e in env) + f"Command:\n{command.rstrip()}")
+               + ("" if enabled else ", switched off") + ".\n"
+               + "".join(f"{e.split('=', 1)[0]}=(value not logged)\n" for e in env) + f"Command:\n{command.rstrip()}")
     if old:
         summary += f"\n\nBefore: runs as {old['user']}, schedule {old['schedule']}.\nCommand:\n{old['command']}"
     log_change(f"{'changed' if identifier else 'created'} {description}", summary)
@@ -1314,8 +1434,7 @@ def save_alerts(request):
         raise RuntimeError("The access token is one word of up to 500 characters.")
     since = current["since"] if current["enabled"] else int(time.time())
     TASK_ALERTS.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-    TASK_ALERTS.write_text(json.dumps({"enabled": enabled, "url": url, "token": token, "since": since}))
-    TASK_ALERTS.chmod(0o600)
+    write_json(TASK_ALERTS, {"enabled": enabled, "url": url, "token": token, "since": since})  # root only from the start
     if has_systemd():
         if enabled:
             (TASK_UNITS / f"{WATCH_UNIT}.service").write_text(WATCH_SERVICE)
@@ -1372,8 +1491,7 @@ def hand_over_alerts():
             tool(["systemctl", "daemon-reload"])
         current = alert_settings()
         if current["enabled"]:
-            TASK_ALERTS.write_text(json.dumps({**current, "enabled": False}))
-            TASK_ALERTS.chmod(0o600)
+            write_json(TASK_ALERTS, {**current, "enabled": False})
             log_change("alerts handed over", "Failure alerts are now sent by Updates > Settings > Notifications, for every plugin.")
     return "handed"
 
@@ -1493,6 +1611,7 @@ def migrate():
     done = []
     if hand_over_alerts() == "handed":
         done.append("alerts handed over to Updates' notifications")
+    done += secure_task_files()
     marker = STATE / "migrated-from-settings"
     if marker.exists():
         return {"done": done}
@@ -1539,6 +1658,7 @@ def migrate():
                 changed_units += 1
     if changed_units:
         done.append(f"updated {changed_units} task units")
+    done += secure_task_files()  # the scripts just moved over
     # The alerts check ran Settings' helper: replace it with this plugin's, as it was. Webhooks (and Settings' webhook
     # listener) are moved by the Webhooks plugin.
     if has_systemd():

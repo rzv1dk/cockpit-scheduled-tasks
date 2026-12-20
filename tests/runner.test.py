@@ -129,6 +129,7 @@ for folder in (old / "tasks", old / "webhooks", m.OLD_STATE, units / "apt-daily.
 (units / "apt-daily.timer.d" / m.OLD_OVERRIDE).write_text(f"{m.OLD_MARK} Schedule changed.\n[Timer]\nOnCalendar=\nOnCalendar=*-*-* 03:00:00\n")
 (units / "other.service").write_text(f"[Service]\nExecStart=/bin/sh {old}/tasks/backup.sh\n")  # not ours: left alone
 m.log_change = lambda *a, **k: None
+m.task_owner = lambda user: (os.getuid(), os.getgid())  # root and the account's group on a real server
 result = m.migrate()
 assert (new / "tasks" / "backup.sh").read_text() == f"#!/bin/sh\n{m.TASK_MARK} Task backup.\necho hi\n"
 assert (new / "tasks" / "backup.sh").stat().st_mode & 0o777 == 0o750, "permissions are kept"
@@ -185,3 +186,113 @@ with _tf.TemporaryDirectory() as units:
         else:
             raise AssertionError(f"accepted {bad}")
 print("Export and import of tasks tests passed.")
+
+# Security: task files are private, environment variables stay out of the unit (which any account can read through
+# systemd), schedules and account-named units are never read as options, and the alert token stays with its host.
+import shutil
+import subprocess
+import urllib.request
+s = importlib.machinery.SourceFileLoader("cockpit_scheduled_tasks_security", str(Path(__file__).resolve().parents[1] / "cockpit-scheduled-tasks-runner")).load_module()
+with tempfile.TemporaryDirectory() as folder:
+    base = Path(folder)
+    s.STATE, s.LOGS, s.RUN, s.ETC = base / "state", base / "logs", base / "run", base / "etc"
+    s.TASK_STATE, s.TASK_UNITS, s.TASK_SCRIPTS = s.STATE / "tasks.json", base / "units", s.ETC / "tasks"
+    s.TASK_UNITS.mkdir()
+    me = (os.getuid(), os.getgid())
+    owners = []
+    s.task_owner = lambda user: owners.append(user) or me  # root and the account's group on a real server
+    logged = []
+    s.log_change = lambda action, details, *a: logged.append(f"{action}\n{details}")
+    s.has_systemd = lambda: True
+    s.task_accounts = lambda: ["root", "tester"]
+    ran = []
+    def fake_tool(argv, text=None, timeout=30):
+        ran.append(argv)
+        if argv[:2] == ["systemd-analyze", "calendar"]:
+            expr = argv[-1]
+            ok = not expr.startswith("-")
+            return SimpleNamespace(returncode=0, stderr="", stdout=f"Normalized form: {expr}\n    Next elapse: Mon 2026-12-21 02:30:00 UTC\n" if ok else "help text\n")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    s.tool = fake_tool
+    values = ['A=plain', 'B=with "quotes" and \\backslash\\', 'C=$HOME `id` 50% ${X}', 'D= spaced  ', "E='single'"]
+    assert s.task_save({"name": "secret-job", "description": "Uses a token", "user": "tester", "command": "echo hi",
+                        "schedule": {"kind": "daily", "time": "02:30"}, "env": values}) == {"saved": "secret-job"}
+    assert ["systemd-analyze", "calendar", "--iterations=3", "--", "*-*-* 02:30:00"] in ran, "a schedule is never an option"
+    script, env_file = s.TASK_SCRIPTS / "secret-job.sh", s.TASK_SCRIPTS / "secret-job.env"
+    service = (s.TASK_UNITS / "cockpit-task-secret-job.service").read_text()
+    assert script.stat().st_mode & 0o777 == 0o750 and "tester" in owners, "the script is readable by root and the task's account only"
+    assert env_file.stat().st_mode & 0o777 == 0o600, "the environment file is root's alone"
+    assert f"EnvironmentFile={env_file}\n" in service and "Environment=" not in service and "plain" not in service, service
+    assert s.task_options("secret-job")["env"] == values, s.task_options("secret-job")
+    assert "plain" not in logged[-1] and "A=(value not logged)" in logged[-1], logged[-1]
+    # systemd reads an environment file as a shell reads double quotes: check the file with sh itself.
+    if shutil.which("sh"):
+        shown = subprocess.run(["sh", "-c", '. "$1"; for v in "$A" "$B" "$C" "$D" "$E"; do printf "%s\\n" "$v"; done', "sh", str(env_file)],
+                               capture_output=True, text=True, check=True).stdout.split("\n")[:5]
+        assert shown == [v.split("=", 1)[1] for v in values], shown
+    # Saving again without variables removes the file and the line.
+    s.find_task = lambda i: {"id": i, "kind": "timer", "unit": "cockpit-task-secret-job.timer", "createdHere": True, "can": {"edit": True},
+                             "user": "tester", "command": "echo hi", "schedule": "", "options": {}}
+    s.task_save({"id": "timer:cockpit-task-secret-job.timer", "command": "echo hi", "user": "root", "schedule": {"kind": "daily", "time": "02:30"}})
+    assert not env_file.exists() and "EnvironmentFile" not in (s.TASK_UNITS / "cockpit-task-secret-job.service").read_text()
+    assert owners[-1] == "root" and script.stat().st_mode & 0o777 == 0o750
+    # A schedule systemd-analyze doesn't normalise (such as one read as an option) is refused.
+    for bad in ("--help", "-h"):
+        try:
+            s.calendar_preview(bad)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"accepted the schedule {bad}")
+    # Tasks from earlier versions: a script every account could read, variables in the unit. Made private once.
+    old_script = s.TASK_SCRIPTS / "legacy.sh"
+    old_script.write_text(f"#!/bin/sh\n{s.TASK_MARK} Task legacy.\necho old\n")
+    old_script.chmod(0o755)
+    (s.TASK_UNITS / "cockpit-task-legacy.service").write_text(
+        f'{s.TASK_MARK}\n[Unit]\nDescription=legacy\n\n[Service]\nType=oneshot\nUser=tester\nWorkingDirectory=~\n'
+        f'Environment="TOKEN=abc \\"q\\" 50%%"\nEnvironment="PLAIN=1"\nExecStart=/bin/sh {old_script}\n')
+    (s.TASK_UNITS / "cockpit-task-legacy.timer").write_text("[Timer]\nOnCalendar=daily\n")
+    before = s.task_options("legacy")["env"]
+    assert before == ['TOKEN=abc "q" 50%', "PLAIN=1"], before
+    changed = s.secure_task_files()
+    legacy_unit = (s.TASK_UNITS / "cockpit-task-legacy.service").read_text()
+    assert old_script.stat().st_mode & 0o777 == 0o750 and len(changed) == 2, changed
+    assert "Environment=" not in legacy_unit and f"EnvironmentFile={s.TASK_SCRIPTS / 'legacy.env'}\nExecStart=" in legacy_unit, legacy_unit
+    assert (s.TASK_SCRIPTS / "legacy.env").stat().st_mode & 0o777 == 0o600 and s.task_options("legacy")["env"] == before
+    assert ["systemctl", "daemon-reload"] in ran and s.secure_task_files() == [], "a second run changes nothing"
+    # Deleting a task removes its environment file too.
+    s.TASK_SCRIPTS.joinpath("secret-job.env").write_text('A="1"\n')
+    s.find_task = lambda i: {"id": i, "kind": "timer", "unit": "cockpit-task-secret-job.timer", "name": "x", "user": "root", "command": "",
+                             "can": {"delete": True}}
+    s.task_delete("timer:cockpit-task-secret-job.timer")
+    assert not any(s.TASK_SCRIPTS.glob("secret-job.*")), list(s.TASK_SCRIPTS.iterdir())
+    # The alerts file is never readable by others, even while it is written.
+    s.TASK_ALERTS = s.ETC / "task-alerts.json"
+    s.shared_notifications = lambda: None
+    s.has_systemd = lambda: False
+    s.save_alerts({"enabled": True, "url": "https://ntfy.example/topic", "token": "tk"})
+    assert s.TASK_ALERTS.stat().st_mode & 0o777 == 0o600 and not list(s.ETC.glob(".tmp-*"))
+# Timers and services named by an account are never read as options of systemctl.
+assert s.USER_TIMER_RE.fullmatch("podman-auto-update.timer") and not s.USER_TIMER_RE.fullmatch("-Mroot@.host.timer")
+s.unit_properties = lambda units, props, scope=(): {units[0]: {"Id": units[0], "Unit": "--global.service"}}
+try:
+    s.task_service({"kind": "usertimer", "user": "tester", "unit": "x.timer"})
+except RuntimeError:
+    pass
+else:
+    raise AssertionError("an account's service named like an option was used")
+s.unit_properties = lambda units, props, scope=(): {units[0]: {"Id": units[0], "Unit": "x.service"}}
+assert s.task_service({"kind": "usertimer", "user": "tester", "unit": "x.timer"})[0] == "x.service"
+# A redirect to another host doesn't carry the alert token; one on the same host does.
+def redirected(to):
+    request = urllib.request.Request("https://alerts.example/topic", data=b"x", headers={"Authorization": "Bearer tk"}, method="POST")
+    return s.HTTPSRedirect().redirect_request(request, None, 302, "Found", {}, to)
+assert redirected("https://alerts.example/other").get_header("Authorization") == "Bearer tk"
+assert redirected("https://elsewhere.example/").get_header("Authorization") is None
+try:
+    redirected("http://alerts.example/plain")
+except RuntimeError:
+    pass
+else:
+    raise AssertionError("followed a redirect away from HTTPS")
+print("Security tests passed: private task files and environment, no options from schedules or account names, the alert token stays with its host.")
