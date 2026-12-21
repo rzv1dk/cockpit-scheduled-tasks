@@ -115,6 +115,8 @@ PLUGIN_TASKS = [
     (re.compile(r"cockpit-cloud-sync-job-(.+)\.timer$"), "Cloud Sync", "Backup job {0}", "/cloud-sync/jobs"),
     (re.compile(r"cockpit-notify-(watch)\.timer$"), "Updates", "Notifications check ({0})", "/cockpit-updates/settings"),
     (re.compile(r"cockpit-updates-(restart)\.timer$"), "Updates", "Restart when needed ({0})", "/cockpit-updates/schedule"),
+    (re.compile(r"cockpit-storage-console-ad-(check)\.timer$"), "Storage Console", "Active Directory alerts ({0})", "/storage-console/domain"),
+    (re.compile(r"cockpit-storage-console-ad-(backup)\.timer$"), "Storage Console", "Active Directory domain {0}", "/storage-console/domain"),
 ]
 
 
